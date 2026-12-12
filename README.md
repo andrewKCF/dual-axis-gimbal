@@ -32,7 +32,6 @@ ZDT 閉環步進馬達 x2                      位址 1 = Tilt（上下），位
 | `HSV_UDP_sender_adpative_arduCam_v2.py` | 影像端（Arducam B0495）：偵測方式相同，只有相機設定不同 |
 | `PID_UDP_ZDT_TILT_RPM.py` | 控制端：兩軸都以速度模式（RPM）追蹤，含手動操作與 Tilt 限位 |
 | `zdt_dual.py` | 函式庫：以單一序列埠控制兩顆 ZDT 馬達 |
-| `TTL_contorl.py` | 參考範例：Raspberry Pi Pico（MicroPython）的 Emm V5 指令，主程式不會用到 |
 | `requirements.txt` | Python 套件清單 |
 
 ## 硬體需求
@@ -142,8 +141,6 @@ py -3.12 PID_UDP_ZDT_TILT_RPM.py
 
 誤差會先換算成畫面寬度 320 px 的尺度再送出：Gemini 2 為畫面顯示值的 1/2，Arducam B0495 為 1/3。同樣的資料也會送到 15006 埠，供繪圖程式使用。
 
-## 授權與來源
+## 授權
 
-本專案採用 [MIT License](LICENSE)，包含 `TTL_contorl.py`。
-
-`TTL_contorl.py` 來自 ZDT（張大頭閉環伺服）提供的 Raspberry Pi Pico 通訊範例，原作者註記保留在檔案開頭。已取得 ZDT 客服同意，以 MIT License 公開。
+本專案採用 [MIT License](LICENSE)。
