@@ -125,4 +125,4 @@ py -3.12 PID_UDP_ZDT_TILT_RPM.py
 
 本專案採用 [MIT License](LICENSE)，包含 `TTL_contorl.py`。
 
-`TTL_contorl.py` 來自 ZDT（張大頭閉環伺服）提供的 Raspberry Pi Pico 通訊範例，原作者註記保留在檔案開頭。
+`TTL_contorl.py` 來自 ZDT（張大頭閉環伺服）提供的 Raspberry Pi Pico 通訊範例，原作者註記保留在檔案開頭。已取得 ZDT 客服同意，以 MIT License 公開。
