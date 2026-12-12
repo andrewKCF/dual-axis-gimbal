@@ -1,0 +1,6 @@
+opencv-python
+numpy
+pygrabber
+pyserial
+keyboard
+simple-pid
