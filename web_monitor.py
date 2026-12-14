@@ -5,7 +5,7 @@
     monitor.start()
     monitor.publish(frame, {"fps": 40.0})   # Call once per frame
     monitor.stop()
-網頁可以觀看與錄影，不能控制雲台。
+網頁可以觀看、錄影、鎖定與解除鎖定目標，不能啟動馬達。
 """
 
 import logging
@@ -37,25 +37,32 @@ PAGE = """<!doctype html>
   #state.warn { background: #9a5b00; }
   #state.bad { background: #b3261e; }
   img { width: 100%; aspect-ratio: 8 / 5; object-fit: contain;
-        background: #000; display: block; }
+        background: #000; display: block; cursor: crosshair; }
   dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
        gap: 12px; margin: 16px 0; }
   dt { color: #9aa0a6; font-size: 13px; }
   dd { margin: 2px 0 0; font-size: 20px; font-variant-numeric: tabular-nums; }
-  .record { display: flex; flex-wrap: wrap; align-items: center;
+  .actions { display: flex; flex-wrap: wrap; align-items: center;
             gap: 12px; margin-top: 12px; }
   button { font: inherit; font-size: 17px; padding: 12px 20px; border: 0;
            border-radius: 6px; color: #fff; cursor: pointer; }
+  #lock { background: #1e7d3c; }
+  #unlock { background: #9a5b00; }
   #start { background: #b3261e; }
   #stop { background: #3f5f8a; }
-  #start:disabled, #stop:disabled { background: #33383d; color: #8b9197; cursor: default; }
+  button:disabled { background: #33383d !important; color: #8b9197; cursor: default; }
 </style>
 </head>
 <body>
 <main>
   <header><h1>雲台影像監看</h1><span id="state">連線中</span></header>
   <img id="video" src="/video" alt="即時影像">
-  <div class="record">
+  <div class="actions">
+    <button id="lock" disabled>鎖定</button>
+    <button id="unlock" disabled>解除鎖定</button>
+    <span id="target" role="status"></span>
+  </div>
+  <div class="actions">
     <button id="start" disabled>開始錄影</button>
     <button id="stop" disabled>停止錄影</button>
     <span id="record" role="status"></span>
@@ -104,6 +111,37 @@ async function record(action) {
 $("start").onclick = () => record("start");
 $("stop").onclick = () => record("stop");
 
+function showTarget(s) {
+  // "locked" is missing when the program has no target control
+  const known = typeof s.locked === "boolean";
+  $("lock").disabled = !known || s.locked || s.auto;
+  $("unlock").disabled = !known || !(s.locked || s.auto);
+  $("target").textContent = s.target_message || (known ? "點影像中的人可指定目標" : "");
+}
+
+async function target(action, point) {
+  try {
+    const r = await fetch("/target/" + action, {
+      method: "POST",
+      headers: {"X-Gimbal": "1", "Content-Type": "application/json"},
+      body: JSON.stringify(point ?? {})});
+    if (!r.ok) throw new Error(r.status);
+  } catch (e) {
+    $("target").textContent = "操作失敗，請重試";
+  }
+}
+$("lock").onclick = () => target("lock");
+$("unlock").onclick = () => target("unlock");
+$("video").onclick = e => {
+  const v = $("video"), box = v.getBoundingClientRect();
+  if (!v.naturalWidth || $("state").className === "bad") return;
+  // The picture may have black bars inside the box
+  const scale = Math.min(box.width / v.naturalWidth, box.height / v.naturalHeight);
+  const x = (e.clientX - box.left - box.width / 2) / (v.naturalWidth * scale) + 0.5;
+  const y = (e.clientY - box.top - box.height / 2) / (v.naturalHeight * scale) + 0.5;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) target("lock", {x, y});
+};
+
 async function poll() {
   try {
     const r = await fetch("/status", {cache: "no-store",
@@ -113,15 +151,18 @@ async function poll() {
     if (offline) { $("video").src = "/video?" + Date.now(); offline = false; }
     if (s.age === null || s.age > 2) show("影像停止更新", "bad");
     else if (s.detected) show("已鎖定目標", "ok");
-    else show("沒有目標", "warn");
+    else if (s.locked === false && s.auto === false) show("未鎖定", "warn");
+    else show("搜尋目標中", "warn");
     for (const k of ["fps", "process_ms", "people", "conf", "dx", "dy"])
       $(k).textContent = s[k] ?? "-";
     showRecord(s);
+    showTarget(s);
   } catch (e) {
     offline = true;
     show("程式離線", "bad");
     $("start").disabled = $("stop").disabled = true;
-    $("record").textContent = "";
+    $("lock").disabled = $("unlock").disabled = true;
+    $("record").textContent = $("target").textContent = "";
   }
   setTimeout(poll, 500);
 }
@@ -145,6 +186,7 @@ class WebMonitor:
         self.frame_id = 0
         self.frame_time = None
         self.status = {}
+        self.command = None
         self.running = False
         self.server = None
         self.recorder = VideoRecorder(self._latest_frame)
@@ -194,6 +236,15 @@ class WebMonitor:
             self.frame_time = time.monotonic()
             self.status = status
             self.cond.notify_all()
+
+    def take_command(self):
+        """Return the newest web command once, or None.
+
+        ("lock", None), ("lock", (x, y)) with x, y in 0..1, or ("unlock", None)
+        """
+        with self.cond:
+            command, self.command = self.command, None
+            return command
 
     def stop(self):
         if not self.running:
@@ -266,11 +317,36 @@ class WebMonitor:
             data.update(self.recorder.status())
             return jsonify(data)
 
+        @app.before_request
+        def check_origin():
+            # Other web sites cannot send this header, so they cannot
+            # record or change the target
+            if (request.method == "POST"
+                    and request.headers.get("X-Gimbal") != "1"):
+                abort(403)
+
+        @app.post("/target/<action>")
+        def target(action):
+            if action not in ("lock", "unlock"):
+                abort(404)
+
+            point = None
+            data = request.get_json(silent=True)
+            if action == "lock" and data:
+                try:
+                    point = (float(data["x"]), float(data["y"]))
+                except (KeyError, TypeError, ValueError):
+                    abort(400)
+                if not all(0 <= v <= 1 for v in point):
+                    abort(400)
+
+            # The tracking loop runs it, so the tracker is used by one thread
+            with self.cond:
+                self.command = (action, point)
+            return jsonify(ok=True)
+
         @app.post("/record/<action>")
         def record(action):
-            # Other web sites cannot send this header, so they cannot record
-            if request.headers.get("X-Gimbal") != "1":
-                abort(403)
             if action == "start" and self.running:
                 self.recorder.start()
             elif action == "stop":

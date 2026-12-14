@@ -250,7 +250,13 @@ def create_detector():
 class PersonTracker:
 
     def __init__(self):
+        self.auto = AUTO_SELECT     # May lock a person without being asked
         self.unlock()
+
+    def release(self):
+        """Forget the person and lock nobody until the user asks again."""
+        self.unlock()
+        self.auto = False
 
     def unlock(self):
         """Forget the current person."""
@@ -283,6 +289,7 @@ class PersonTracker:
         self.box = person[:4].copy()
         self.conf = float(person[4])
         self.last_seen = now
+        self.auto = AUTO_SELECT     # Back to normal after a release
 
     def select(self, people, x, y, now):
         """Lock the person under the mouse; return True on success."""
@@ -328,7 +335,7 @@ class PersonTracker:
 
         if not self.locked:
             candidates = [p for p in people if p[4] >= ACQUIRE_CONF]
-            if not AUTO_SELECT or not candidates:
+            if not self.auto or not candidates:
                 return False
             self.lock(max(candidates, key=self.area), now)
             return True
@@ -400,11 +407,37 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
              2, (0, 255, 0))
     elif tracker.locked:
         text("PERSON LOST", 1, (0, 0, 255))
+    elif tracker.auto:
+        text("SEARCHING FOR A PERSON", 1, (0, 255, 255))
     else:
-        text("NO TARGET - CLICK A PERSON", 1, (0, 255, 255))
+        text("UNLOCKED - CLICK A PERSON", 1, (0, 255, 255))
 
     text(f"FPS: {fps:.1f}  Process: {process_ms:.1f} ms  "
          f"People: {len(people)}", 3, (0, 255, 255))
+
+
+# =========================================================
+# 網頁操作
+# =========================================================
+
+def apply_web_command(command, tracker, people, now):
+    """Run a lock / unlock request from the web page; return a message."""
+
+    action, point = command
+
+    if action == "unlock":
+        tracker.release()
+        return "已解除鎖定"
+
+    if point is None:
+        # update() locks the largest person as soon as one is visible
+        tracker.auto = True
+        return ""
+
+    if tracker.select(people, point[0] * FRAME_WIDTH,
+                      point[1] * FRAME_HEIGHT, now):
+        return "已鎖定點選的人物"
+    return "點選的位置沒有人物"
 
 
 # =========================================================
@@ -442,6 +475,8 @@ def main():
     frames = 0
     process_total = 0.0
     fps_start = time.perf_counter()
+    web_message = ""
+    web_message_until = 0.0
 
     try:
         while True:
@@ -468,6 +503,13 @@ def main():
             if click is not None:
                 tracker.select(people, *click, now)
                 click = None
+
+            command = monitor.take_command()
+            if command is not None:
+                web_message = apply_web_command(command, tracker, people, now)
+                web_message_until = now + 3
+            elif now > web_message_until:
+                web_message = ""
 
             detected = tracker.update(people, now)
             dx = dy = 0.0
@@ -502,6 +544,9 @@ def main():
                 "process_ms": round(process_ms, 1),
                 "people": len(people),
                 "detected": bool(detected),
+                "locked": tracker.locked,
+                "auto": tracker.auto,
+                "target_message": web_message,
                 "conf": round(tracker.conf, 2) if detected else None,
                 "dx": round(dx, 1) if detected else None,
                 "dy": round(dy, 1) if detected else None,
@@ -513,6 +558,7 @@ def main():
                 break
             if key == ord("r"):
                 tracker.unlock()
+                tracker.auto = AUTO_SELECT
 
     finally:
         # Always tell the PID side that the target is gone
