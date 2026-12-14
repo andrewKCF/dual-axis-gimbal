@@ -62,6 +62,7 @@ ACQUIRE_CONF = 0.50         # Confidence needed to lock a new person
 TRACK_CONF = 0.25           # Lower limit once locked (hysteresis)
 
 AUTO_SELECT = True          # Lock the largest person when nobody is selected
+LOCK_STARTS_PID = True      # Locking by click or web page starts the motors
 AIM_Y = 0.5                 # Aim point in the box: 0 = top, 0.5 = center
 
 GATE_SCALE = 0.6            # Search radius relative to the box size
@@ -126,6 +127,19 @@ def send_error(sock, dx, dy, detected=True):
 
     except OSError as e:
         print(f"繪圖 UDP 傳送失敗 ({PLOT_IP}:{PLOT_PORT})：{e}")
+
+
+def send_mode(sock, mode):
+    """Ask the PID program to switch to "AUTO" or "MANUAL"."""
+
+    if not LOCK_STARTS_PID:
+        return
+
+    try:
+        sock.sendto(f"MODE,{mode}".encode("ascii"), (UDP_IP, UDP_PORT))
+        print(f"通知 PID 切換模式：{mode}")
+    except OSError as e:
+        print(f"PID 模式切換傳送失敗：{e}")
 
 
 # =========================================================
@@ -251,12 +265,14 @@ class PersonTracker:
 
     def __init__(self):
         self.auto = AUTO_SELECT     # May lock a person without being asked
+        self.start_pid = False      # The user asked to lock: start the motors
         self.unlock()
 
     def release(self):
         """Forget the person and lock nobody until the user asks again."""
         self.unlock()
         self.auto = False
+        self.start_pid = False
 
     def unlock(self):
         """Forget the current person."""
@@ -302,6 +318,7 @@ class PersonTracker:
 
         # The smallest box is normally the one the user means
         self.lock(min(hits, key=self.area), now)
+        self.start_pid = True
         return True
 
     def match(self, people):
@@ -432,7 +449,8 @@ def apply_web_command(command, tracker, people, now):
     if point is None:
         # update() locks the largest person as soon as one is visible
         tracker.auto = True
-        return ""
+        tracker.start_pid = True
+        return "已鎖定" if tracker.locked else ""
 
     if tracker.select(people, point[0] * FRAME_WIDTH,
                       point[1] * FRAME_HEIGHT, now):
@@ -508,6 +526,8 @@ def main():
             if command is not None:
                 web_message = apply_web_command(command, tracker, people, now)
                 web_message_until = now + 3
+                if command[0] == "unlock":
+                    send_mode(sock, "MANUAL")
             elif now > web_message_until:
                 web_message = ""
 
@@ -521,6 +541,13 @@ def main():
 
             # Undo the mirror for UDP, so the pan motor direction is unchanged
             send_error(sock, -dx if MIRROR_IMAGE else dx, dy, detected)
+
+            # After the error packet, so the PID starts with fresh data.
+            # Automatic selection alone never starts the motors.
+            if tracker.start_pid and detected:
+                tracker.start_pid = False
+                send_mode(sock, "AUTO")
+
             process_total += time.perf_counter() - start
             frames += 1
 
@@ -563,6 +590,8 @@ def main():
     finally:
         # Always tell the PID side that the target is gone
         send_error(sock, 0, 0, False)
+        # The motors must not start by themselves when this program restarts
+        send_mode(sock, "MANUAL")
         sock.close()
         monitor.stop()
         cap.release()

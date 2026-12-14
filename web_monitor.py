@@ -5,7 +5,8 @@
     monitor.start()
     monitor.publish(frame, {"fps": 40.0})   # Call once per frame
     monitor.stop()
-網頁可以觀看、錄影、鎖定與解除鎖定目標，不能啟動馬達。
+網頁可以觀看、錄影、鎖定與解除鎖定目標。
+注意：YOLO 版鎖定目標時，會同時啟動馬達的自動追蹤。
 """
 
 import logging
@@ -114,9 +115,9 @@ $("stop").onclick = () => record("stop");
 function showTarget(s) {
   // "locked" is missing when the program has no target control
   const known = typeof s.locked === "boolean";
-  $("lock").disabled = !known || s.locked || s.auto;
-  $("unlock").disabled = !known || !(s.locked || s.auto);
-  $("target").textContent = s.target_message || (known ? "點影像中的人可指定目標" : "");
+  // Always available: they also start and stop the motor tracking
+  $("lock").disabled = $("unlock").disabled = !known;
+  $("target").textContent = s.target_message || (known ? "鎖定或點影像中的人，會啟動馬達追蹤" : "");
 }
 
 async function target(action, point) {

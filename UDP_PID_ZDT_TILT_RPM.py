@@ -114,7 +114,12 @@ class QuietZDTMotor(ZDTDualMotor):
 # =========================================================
 
 class ErrorReceiver:
-    """Receive 'status,dx,dy' packets and keep only the newest one."""
+    """Receive 'status,dx,dy' packets and keep only the newest one.
+
+    'MODE,AUTO' and 'MODE,MANUAL' packets request a mode change.
+    """
+
+    MODE_REQUESTS = {b"MODE,AUTO": "AUTO", b"MODE,MANUAL": "MANUAL"}
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -123,6 +128,12 @@ class ErrorReceiver:
         self.detected = False
         self.dx = self.dy = 0.0
         self.last_time = -math.inf
+        self.mode_request = None
+
+    def take_mode_request(self):
+        """Return the newest mode request once, or None."""
+        request, self.mode_request = self.mode_request, None
+        return request
 
     def poll(self):
         """Return True when at least one new valid packet arrived."""
@@ -134,6 +145,10 @@ class ErrorReceiver:
                 data, _ = self.sock.recvfrom(1024)
             except BlockingIOError:
                 break
+
+            if data in self.MODE_REQUESTS:
+                self.mode_request = self.MODE_REQUESTS[data]
+                continue
 
             try:
                 status, dx, dy = data.decode("utf-8").split(",")
@@ -378,6 +393,7 @@ def print_help():
     print("Home   ：Tilt 回到啟動位置，並切回手動")
     print("Space  ：立即停止兩軸，並切回手動")
     print("Esc    ：結束程式")
+    print("YOLO 版鎖定人物時會自動切到 A，解除鎖定時切回 M")
     print("注意：按鍵為全域偵測，在其他視窗打字也會觸發")
     print("==================================\n")
 
@@ -388,9 +404,15 @@ def control_loop(gimbal, receiver):
     next_print = 0.0
     pressed = keyboard.is_pressed
 
+    # Ignore requests sent before the motors were ready
+    receiver.poll()
+    receiver.take_mode_request()
+
     while not pressed("esc"):
         start = time.monotonic()
         updated = receiver.poll()
+        # Taken every loop, so a request during Space or Home is dropped
+        request = receiver.take_mode_request()
 
         try:
             home = pressed("home")
@@ -407,6 +429,8 @@ def control_loop(gimbal, receiver):
                     gimbal.set_mode("MANUAL")
                 elif pressed("a"):
                     gimbal.set_mode("AUTO")
+                elif request is not None:
+                    gimbal.set_mode(request)
 
                 if gimbal.mode == "AUTO":
                     gimbal.auto(updated, receiver.detected,
