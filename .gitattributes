@@ -1,0 +1,2 @@
+# Keep the Big5 encoding and CRLF of batch files
+*.bat -text

@@ -25,7 +25,7 @@ UDP_PORT = 15005
 PLOT_IP = "127.0.0.1"
 PLOT_PORT = 15006
 
-# Scale dx/dy to the 320x240 pixel scale expected by PID_UDP.py
+# Scale dx/dy to the 320x240 pixel scale expected by the PID receiver
 UDP_ERROR_SCALE = 320 / FRAME_WIDTH
 
 # =========================================================

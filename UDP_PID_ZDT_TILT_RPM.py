@@ -1,7 +1,7 @@
 # =========================================================
-# PID_UDP_ZDT_TILT_RPM.py
+# UDP_PID_ZDT_TILT_RPM.py
 #
-# HSV_UDP_sender_adpative_gemini2_v2.py --UDP--> PID --> ZDT motors
+# UDP_sender_*.py --UDP--> PID --> ZDT motors
 #
 # Pan  (address 2): velocity mode, PID output = RPM
 # Tilt (address 1): velocity mode, PID output = RPM
@@ -22,7 +22,7 @@ from zdt_dual import ZDTDualMotor
 # 1. 通訊設定
 # =========================================================
 
-COM_PORT = "COM3"
+COM_PORT = "COM5"
 
 TILT_ADDR = 1
 PAN_ADDR = 2

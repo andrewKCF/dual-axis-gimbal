@@ -1,0 +1,528 @@
+"""
+YOLO 人物追蹤（Arducam B0495 + CUDA）
+偵測人物並以 UDP 送出 status,dx,dy，格式與 UDP_sender_adpative_HSV_arduCam_v2.py 相同。
+"""
+
+import math
+import socket
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from ultralytics import YOLO
+
+from web_monitor import WebMonitor
+
+try:
+    from pygrabber.dshow_graph import FilterGraph
+except ImportError:
+    FilterGraph = None      # Fall back to CAMERA_ID
+
+# =========================================================
+# 基本設定
+# =========================================================
+
+# Select the camera by name: numeric IDs may change after re-plugging
+CAMERA_NAME = "Arducam B0495 (USB3 2.3MP)"
+CAMERA_ID = 0               # Used only when pygrabber is not installed
+FRAME_WIDTH = 960
+FRAME_HEIGHT = 600
+CAMERA_FOURCC = "YUY2"
+CAMERA_FPS = 80
+
+# Mirror the image left-right (display, selection and detection)
+MIRROR_IMAGE = False
+
+UDP_IP = "127.0.0.1"
+UDP_PORT = 15005
+PLOT_IP = "127.0.0.1"
+PLOT_PORT = 15006
+
+# Web page monitor. "127.0.0.1" = this PC only, "0.0.0.0" = whole network
+WEB_ENABLED = True
+#WEB_HOST = "127.0.0.1"
+WEB_HOST = "127.0.0.1"
+WEB_PORT = 5000
+
+# Scale dx/dy to the 320-pixel-wide scale expected by the PID receiver
+UDP_ERROR_SCALE = 320 / FRAME_WIDTH
+
+# =========================================================
+# YOLO 與追蹤設定
+# =========================================================
+
+MODEL_PATH = Path(__file__).resolve().parent / "yolo26n.pt"
+DEVICE = "cuda:0"
+IMAGE_SIZE = 640
+PERSON_CLASS = 0            # COCO class 0 = person
+
+ACQUIRE_CONF = 0.50         # Confidence needed to lock a new person
+TRACK_CONF = 0.25           # Lower limit once locked (hysteresis)
+
+AUTO_SELECT = True          # Lock the largest person when nobody is selected
+AIM_Y = 0.5                 # Aim point in the box: 0 = top, 0.5 = center
+
+GATE_SCALE = 0.6            # Search radius relative to the box size
+GATE_MIN = 60               # Minimum search radius (px)
+GATE_GROWTH = 8             # Radius growth per missed frame (px)
+GATE_GROWTH_FRAMES = 15     # Stop growing here, so a far person is not taken
+MAX_SIZE_RATIO = 2.5        # Reject sudden box area changes beyond this
+HOLD_FRAMES = 3             # Keep the last error for brief dropouts
+LOST_SECONDS = 1.0          # Then give up and look for a person again
+
+# =========================================================
+# UDP 傳送追蹤誤差
+# 封包格式：1,dx,dy 或 0,0,0
+# =========================================================
+
+def send_error(sock, dx, dy, detected=True):
+    """
+    將追蹤狀態與 dx/dy 同時傳送給 PID 與繪圖接收端。
+    封包格式：status,dx,dy
+    status = 1：偵測到目標
+    status = 0：未偵測到目標
+    """
+
+    status = 1 if detected else 0
+
+    # Convert to the pixel scale expected by the PID receiver
+    send_dx = int(round(dx * UDP_ERROR_SCALE))
+    send_dy = int(round(dy * UDP_ERROR_SCALE))
+    message = f"{status},{send_dx},{send_dy}"
+    data = message.encode("utf-8")
+
+    # 傳送給原本的 HSV / PID 接收程式
+    try:
+        sent_pid = sock.sendto(data, (UDP_IP, UDP_PORT))
+
+        if sent_pid != len(data):
+            print("警告：PID UDP 封包未完整送出")
+
+    except OSError as e:
+        print(f"PID UDP 傳送失敗 ({UDP_IP}:{UDP_PORT})：{e}")
+
+    # 同步傳送給繪圖程式
+    try:
+        sent_plot = sock.sendto(data, (PLOT_IP, PLOT_PORT))
+
+        if sent_plot != len(data):
+            print("警告：繪圖 UDP 封包未完整送出")
+
+        # 第一次傳送時顯示，之後每 30 個封包顯示一次
+        send_error.packet_count = getattr(
+            send_error, "packet_count", 0
+        ) + 1
+
+        if (
+            send_error.packet_count == 1
+            or send_error.packet_count % 30 == 0
+        ):
+            print(
+                f"[PLOT TX #{send_error.packet_count}] "
+                f"{PLOT_IP}:{PLOT_PORT} <- {message}"
+            )
+
+    except OSError as e:
+        print(f"繪圖 UDP 傳送失敗 ({PLOT_IP}:{PLOT_PORT})：{e}")
+
+
+# =========================================================
+# Arducam B0495 攝影機
+# =========================================================
+
+def find_camera_id(name):
+    """Return the DirectShow index of the named camera, or None."""
+
+    if FilterGraph is None:
+        print(f"未安裝 pygrabber，改用固定的攝影機 ID={CAMERA_ID}")
+        return CAMERA_ID
+
+    devices = FilterGraph().get_input_devices()
+
+    print("\n========== VIDEO DEVICES ==========")
+    for camera_id, device_name in enumerate(devices):
+        print(f"ID: {camera_id} | Name: {device_name}")
+
+    for camera_id, device_name in enumerate(devices):
+        if device_name.strip() == name:
+            return camera_id
+
+    return None
+
+
+def get_fourcc(cap):
+    """Return the active pixel format as text."""
+
+    value = int(cap.get(cv2.CAP_PROP_FOURCC))
+    return "".join(chr((value >> (8 * i)) & 0xFF) for i in range(4))
+
+
+def open_camera():
+    """Open the Arducam B0495 camera; return None on failure."""
+
+    camera_id = find_camera_id(CAMERA_NAME)
+
+    if camera_id is None:
+        print(f"找不到攝影機：{CAMERA_NAME}，請檢查 USB 連線。")
+        return None
+
+    # pygrabber indices match the DirectShow backend only
+    cap = cv2.VideoCapture(camera_id, cv2.CAP_DSHOW)
+
+    if not cap.isOpened():
+        cap.release()
+        print(f"無法開啟攝影機：{CAMERA_NAME} (ID={camera_id})")
+        print("請確認沒有其他程式正在使用攝影機。")
+        return None
+
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*CAMERA_FOURCC))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Reduce latency if supported
+
+    # Read back what the driver actually applied
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    driver_fps = cap.get(cv2.CAP_PROP_FPS)
+    fourcc = get_fourcc(cap)
+
+    print("\n========== CAMERA ==========")
+    print(f"Camera       : {CAMERA_NAME} (ID={camera_id})")
+    print(f"Resolution   : {width}x{height}")
+    print(f"FOURCC       : {fourcc}")
+    print(f"Driver FPS   : {driver_fps:.2f}")
+    print("============================")
+
+    if (
+        (width, height) != (FRAME_WIDTH, FRAME_HEIGHT)
+        or fourcc != CAMERA_FOURCC
+        or abs(driver_fps - CAMERA_FPS) > 1
+    ):
+        print("警告：攝影機實際設定與要求不同。")
+
+    return cap
+
+
+# =========================================================
+# YOLO 人物偵測
+# =========================================================
+
+class PersonDetector:
+
+    def __init__(self):
+        self.model = YOLO(str(MODEL_PATH))
+        # The first calls are slow, so run them before tracking starts
+        blank = np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), np.uint8)
+        for _ in range(5):
+            self.detect(blank)
+
+    def detect(self, frame):
+        """Return an Nx5 array of people: x1, y1, x2, y2, confidence."""
+        result = self.model.predict(
+            frame, imgsz=IMAGE_SIZE, conf=TRACK_CONF, classes=[PERSON_CLASS],
+            device=DEVICE, verbose=False)[0]
+        return result.boxes.data[:, :5].cpu().numpy()
+
+
+def create_detector():
+    """Load YOLO on the GPU; return None on failure."""
+
+    if not torch.cuda.is_available():
+        print("目前的 Python 無法使用 CUDA（PyTorch 可能是 CPU 版）。")
+        print("請用 run.bat 啟動 yolo_cuda128 環境後再執行。")
+        return None
+
+    if not MODEL_PATH.is_file():
+        print(f"找不到模型檔：{MODEL_PATH}")
+        return None
+
+    print(f"載入 {MODEL_PATH.name}，GPU：{torch.cuda.get_device_name(0)}")
+    return PersonDetector()
+
+
+# =========================================================
+# 單一人物追蹤器
+# =========================================================
+
+class PersonTracker:
+
+    def __init__(self):
+        self.unlock()
+
+    def unlock(self):
+        """Forget the current person."""
+        self.box = None             # x1, y1, x2, y2
+        self.conf = 0.0
+        self.vel = np.zeros(2)
+        self.missed = 0
+        self.last_seen = 0.0
+
+    @property
+    def locked(self):
+        return self.box is not None
+
+    @staticmethod
+    def center(box):
+        return np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2])
+
+    @staticmethod
+    def area(box):
+        return max(1.0, float((box[2] - box[0]) * (box[3] - box[1])))
+
+    @property
+    def aim(self):
+        """Point that the gimbal should center on."""
+        x1, y1, x2, y2 = self.box
+        return (float(x1 + x2) / 2, float(y1 + (y2 - y1) * AIM_Y))
+
+    def lock(self, person, now):
+        self.unlock()
+        self.box = person[:4].copy()
+        self.conf = float(person[4])
+        self.last_seen = now
+
+    def select(self, people, x, y, now):
+        """Lock the person under the mouse; return True on success."""
+
+        hits = [p for p in people if p[0] <= x <= p[2] and p[1] <= y <= p[3]]
+
+        if not hits:
+            print("點選的位置沒有偵測到人物。")
+            return False
+
+        # The smallest box is normally the one the user means
+        self.lock(min(hits, key=self.area), now)
+        return True
+
+    def match(self, people):
+        """Return the detection that best continues the locked person."""
+
+        center = self.center(self.box) + self.vel
+        size = max(self.box[2] - self.box[0], self.box[3] - self.box[1])
+        radius = (max(GATE_MIN, GATE_SCALE * size)
+                  + GATE_GROWTH * min(self.missed, GATE_GROWTH_FRAMES))
+
+        best = None
+        best_score = -math.inf
+
+        for person in people:
+            distance = float(np.linalg.norm(self.center(person) - center))
+            ratio = abs(math.log(self.area(person) / self.area(self.box)))
+
+            if distance > radius or ratio > math.log(MAX_SIZE_RATIO):
+                continue
+
+            # Prefer the nearest person with a similar size
+            score = -distance / radius - 0.5 * ratio
+            if score > best_score:
+                best_score = score
+                best = person
+
+        return best
+
+    def update(self, people, now):
+        """Follow the locked person; return True while the target is valid."""
+
+        if not self.locked:
+            candidates = [p for p in people if p[4] >= ACQUIRE_CONF]
+            if not AUTO_SELECT or not candidates:
+                return False
+            self.lock(max(candidates, key=self.area), now)
+            return True
+
+        person = self.match(people)
+
+        if person is None:
+            self.missed += 1
+            self.vel *= 0.5
+            if now - self.last_seen > LOST_SECONDS:
+                self.unlock()
+                return False
+            # Brief dropout: keep the last error instead of stopping the motor
+            return self.missed <= HOLD_FRAMES
+
+        if self.missed == 0:
+            step = self.center(person) - self.center(self.box)
+            self.vel = 0.5 * self.vel + 0.5 * step
+        else:
+            self.vel = np.zeros(2)
+
+        self.box = person[:4].copy()
+        self.conf = float(person[4])
+        self.missed = 0
+        self.last_seen = now
+        return True
+
+
+# =========================================================
+# 滑鼠點選
+# =========================================================
+
+click = None
+
+
+def on_mouse(event, x, y, flags, param):
+    global click
+    if event == cv2.EVENT_LBUTTONDOWN:
+        click = (x, y)
+
+
+# =========================================================
+# 畫面資訊
+# =========================================================
+
+def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
+    height, width = frame.shape[:2]
+    center = (width // 2, height // 2)
+
+    def text(message, row, color):
+        cv2.putText(frame, message, (10, 30 * row),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+    cv2.drawMarker(frame, center, (255, 255, 0), cv2.MARKER_CROSS, 30, 2)
+
+    # Everyone in grey, the locked person in red
+    for person in people:
+        x1, y1, x2, y2 = person[:4].astype(int).tolist()
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (160, 160, 160), 1)
+
+    if detected:
+        x1, y1, x2, y2 = tracker.box.astype(int).tolist()
+        target = tuple(int(round(v)) for v in tracker.aim)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.circle(frame, target, 6, (0, 255, 0), -1)
+        cv2.line(frame, center, target, (255, 0, 255), 2)
+        text("HOLD" if tracker.missed else "PERSON LOCKED", 1, (0, 255, 0))
+        text(f"dx={dx:.1f}, dy={dy:.1f}  Conf={tracker.conf:.2f}",
+             2, (0, 255, 0))
+    elif tracker.locked:
+        text("PERSON LOST", 1, (0, 0, 255))
+    else:
+        text("NO TARGET - CLICK A PERSON", 1, (0, 255, 255))
+
+    text(f"FPS: {fps:.1f}  Process: {process_ms:.1f} ms  "
+         f"People: {len(people)}", 3, (0, 255, 255))
+
+
+# =========================================================
+# 主程式
+# =========================================================
+
+def main():
+    global click
+
+    # Load the model first, so the camera is not left waiting
+    detector = create_detector()
+
+    if detector is None:
+        return
+
+    cap = open_camera()
+
+    if cap is None:
+        return
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tracker = PersonTracker()
+    monitor = WebMonitor(WEB_HOST, WEB_PORT)
+
+    if WEB_ENABLED:
+        monitor.start()
+
+    cv2.namedWindow("Video", cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback("Video", on_mouse)
+
+    print("\n滑鼠左鍵：點選人物；R：重新選擇目標；Q：離開")
+    print(f"UDP 傳送目標：{UDP_IP}:{UDP_PORT}，誤差縮放 x{UDP_ERROR_SCALE:.3f}")
+
+    fps = process_ms = 0.0
+    frames = 0
+    process_total = 0.0
+    fps_start = time.perf_counter()
+
+    try:
+        while True:
+            ok, frame = cap.read()
+
+            if not ok:
+                print("無法讀取攝影機畫面")
+                send_error(sock, 0, 0, False)
+                if cv2.waitKey(50) & 0xFF == ord("q"):
+                    break
+                continue
+
+            start = time.perf_counter()  # Excludes camera waiting time
+
+            if frame.shape[:2] != (FRAME_HEIGHT, FRAME_WIDTH):
+                frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+
+            if MIRROR_IMAGE:
+                frame = cv2.flip(frame, 1)
+
+            people = detector.detect(frame)
+            now = time.perf_counter()
+
+            if click is not None:
+                tracker.select(people, *click, now)
+                click = None
+
+            detected = tracker.update(people, now)
+            dx = dy = 0.0
+
+            if detected:
+                aim_x, aim_y = tracker.aim
+                dx = aim_x - FRAME_WIDTH / 2
+                dy = aim_y - FRAME_HEIGHT / 2
+
+            # Undo the mirror for UDP, so the pan motor direction is unchanged
+            send_error(sock, -dx if MIRROR_IMAGE else dx, dy, detected)
+            process_total += time.perf_counter() - start
+            frames += 1
+
+            elapsed = time.perf_counter() - fps_start
+
+            if elapsed >= 1.0:
+                fps = frames / elapsed
+                process_ms = process_total / frames * 1000
+                print(f"FPS: {fps:.1f} | 偵測處理: {process_ms:.2f} ms | "
+                      f"人數: {len(people)} | 目標: {detected} | "
+                      f"dx={dx:.1f}, dy={dy:.1f}")
+                frames = 0
+                process_total = 0.0
+                fps_start = time.perf_counter()
+
+            draw_overlay(frame, people, tracker, detected, dx, dy,
+                         fps, process_ms)
+            cv2.imshow("Video", frame)
+            monitor.publish(frame, {
+                "fps": round(fps, 1),
+                "process_ms": round(process_ms, 1),
+                "people": len(people),
+                "detected": bool(detected),
+                "conf": round(tracker.conf, 2) if detected else None,
+                "dx": round(dx, 1) if detected else None,
+                "dy": round(dy, 1) if detected else None,
+            })
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("q"):
+                break
+            if key == ord("r"):
+                tracker.unlock()
+
+    finally:
+        # Always tell the PID side that the target is gone
+        send_error(sock, 0, 0, False)
+        sock.close()
+        monitor.stop()
+        cap.release()
+        cv2.destroyAllWindows()
+        print("YOLO 人物追蹤程式已結束")
+
+
+if __name__ == "__main__":
+    main()

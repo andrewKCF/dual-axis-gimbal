@@ -1,94 +1,155 @@
 # Dual-Axis Gimbal 雙軸追蹤雲台
 
-用 HSV 顏色偵測搭配 PID，讓雙軸步進馬達雲台自動追蹤彩色目標，支援 Orbbec Gemini 2（60 FPS）與 Arducam B0495（80 FPS）兩種相機。
+讓雙軸步進馬達雲台自動追蹤目標。影像端可選擇 **YOLO 人物偵測**或 **HSV 顏色偵測**，再用 PID 控制兩顆 ZDT 閉環步進馬達；YOLO 版另有網頁監看與錄影功能。
 
 ![雲台結構說明](雲台_標註.png)
 
-**示範影片**：[2026-12-12 15-33-47_剪輯.mp4](<2026-12-12 15-33-47_剪輯.mp4>)
+**示範影片**（HSV 顏色追蹤）：[2026-12-12 15-33-47_剪輯.mp4](<2026-12-12 15-33-47_剪輯.mp4>)
 
 ## 系統架構
 
 ```text
-Orbbec Gemini 2 (640x480, 60 FPS) 或 Arducam B0495 (960x600, 80 FPS)
-        │ USB
-        ▼
-HSV_UDP_sender_adpative_gemini2_v2.py   偵測顏色，計算目標與畫面中心的誤差
-（或 HSV_UDP_sender_adpative_arduCam_v2.py）
+┌─ 影像端（擇一執行）──────────────────────────┐
+│ UDP_sender_yolopeople_arduCam_v2.py    人物  │──► 網頁監看、錄影
+│ UDP_sender_adpative_HSV_arduCam_v2.py  顏色  │    http://127.0.0.1:5000
+│ UDP_sender_adpative_HSV_gemini2_v2.py  顏色  │    （僅 YOLO 版）
+└──────────────────────────────────────────────┘
         │ UDP 127.0.0.1:15005   "status,dx,dy"
         ▼
-PID_UDP_ZDT_TILT_RPM.py                 PID 計算 + 鍵盤操作
+UDP_PID_ZDT_TILT_RPM.py       PID 計算 + 鍵盤操作
         │ zdt_dual.py（Emm V5 序列協定，115200 bps）
         ▼
-ZDT 閉環步進馬達 x2                      位址 1 = Tilt（上下），位址 2 = Pan（左右）
+ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pan（左右）
 ```
 
 影像與馬達控制是兩個獨立程式，透過 UDP 溝通，可以分開測試與調整。
 
-## 檔案說明
+## 各程式功能
 
-| 檔案 | 用途 |
+### 直接執行的程式
+
+| 程式 | 功能 | 相機 | 需要 CUDA |
+|---|---|---|---|
+| `run.bat` | 啟動 `yolo_cuda128` 環境、檢測函式庫、列出執行指令 | - | - |
+| `UDP_sender_yolopeople_arduCam_v2.py` | 用 YOLO26n 偵測並鎖定一個人，送出誤差；提供網頁監看與錄影 | Arducam B0495 | 是 |
+| `UDP_sender_adpative_HSV_arduCam_v2.py` | 用滑鼠選色，追蹤該顏色的目標，送出誤差 | Arducam B0495 | 否 |
+| `UDP_sender_adpative_HSV_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 否 |
+| `UDP_PID_ZDT_TILT_RPM.py` | 接收誤差，以速度模式（RPM）控制兩軸；含手動操作與 Tilt 限位 | - | 否 |
+
+### 函式庫（不用直接執行）
+
+| 檔案 | 功能 |
 |---|---|
-| `HSV_UDP_sender_adpative_gemini2_v2.py` | 影像端（Gemini 2）：選色、追蹤目標、以 UDP 送出誤差 |
-| `HSV_UDP_sender_adpative_arduCam_v2.py` | 影像端（Arducam B0495）：偵測方式相同，只有相機設定不同 |
-| `PID_UDP_ZDT_TILT_RPM.py` | 控制端：兩軸都以速度模式（RPM）追蹤，含手動操作與 Tilt 限位 |
-| `zdt_dual.py` | 函式庫：以單一序列埠控制兩顆 ZDT 馬達 |
-| `requirements.txt` | Python 套件清單 |
+| `zdt_dual.py` | 以單一序列埠控制兩顆 ZDT 馬達 |
+| `web_monitor.py` | Flask 網頁：即時影像、追蹤狀態、錄影按鈕 |
+| `video_recorder.py` | 背景錄影，存成 30 FPS 的 MP4 |
 
-## 硬體需求
+### 影像程式比較
 
-- 相機擇一（USB 3.0）：Orbbec Gemini 2 或 Arducam B0495
+| 項目 | YOLO + Arducam | HSV + Arducam | HSV + Gemini 2 |
+|---|---|---|---|
+| 解析度 / 格式 | 960x600 YUY2 | 960x600 YUY2 | 640x480 YUY2 |
+| 相機 FPS | 80 | 80 | 60 |
+| 追蹤中實測 FPS | 約 40–48 | 約 66–73 | 約 57–60 |
+| 目標選擇 | 自動鎖定最大的人，或滑鼠點選 | 滑鼠拖曳選色 | 滑鼠拖曳選色 |
+
+YOLO 的速度是在 RTX 3050 Laptop GPU 上測得。
+
+## 執行環境
+
+### 硬體
+
+- 相機擇一（USB 3.0）：Arducam B0495 或 Orbbec Gemini 2
 - ZDT 閉環步進馬達 x2，Emm V5 協定，位址分別設為 1 和 2
 - USB 轉 TTL 模組（例如 CH340）
 - 符合馬達規格的電源
+- NVIDIA 顯示卡（只有 YOLO 版需要）
 
-## 安裝
+### 軟體
 
-環境為 Windows 11、Python 3.12。影像程式使用 DirectShow，因此只支援 Windows。
+| 項目 | 版本 |
+|---|---|
+| 作業系統 | Windows 11（影像程式使用 DirectShow，只支援 Windows） |
+| Python | 3.12 |
+| PyTorch | 2.9.1 + CUDA 12.8 |
+| Ultralytics | 8.4.175 |
+
+### 安裝
+
+`run.bat` 會啟動 `%USERPROFILE%\envs\yolo_cuda128`，請把虛擬環境建立在這個位置。以下指令在 PowerShell 執行：
 
 ```powershell
-py -3.12 -m pip install -r requirements.txt
+# 1. Create and activate the virtual environment
+py -3.12 -m venv "$env:USERPROFILE\envs\yolo_cuda128"
+& "$env:USERPROFILE\envs\yolo_cuda128\Scripts\Activate.ps1"
+
+# 2. Install the CUDA build of PyTorch first, or pip will pick the CPU build
+python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
+
+# 3. Install the other packages
+python -m pip install -r requirements.txt
+
+# 4. Download the YOLO model into this folder
+python -c "from ultralytics import YOLO; YOLO('yolo26n.pt')"
 ```
 
-執行前請確認：
+如果 PowerShell 不允許執行 `Activate.ps1`，可改用命令提示字元執行 `activate.bat`。
 
-- `PID_UDP_ZDT_TILT_RPM.py` 的 `COM_PORT` 與裝置管理員顯示的埠號相同（預設 `COM3`）。
+只使用 HSV 版時，不需要第 2、4 步，第 3 步改為：
+
+```powershell
+python -m pip install opencv-python numpy pygrabber pyserial keyboard simple-pid
+```
+
+### 執行前確認
+
+- `UDP_PID_ZDT_TILT_RPM.py` 的 `COM_PORT` 要與裝置管理員顯示的埠號相同（預設 `COM5`）。
 - 使用其他相機時，修改影像程式的 `CAMERA_NAME`。
 
-## 使用方式
+## 執行方式
+
+需要兩個視窗：一個執行影像程式，一個執行馬達控制。影像程式一次只能開一個。
 
 ### 1. 啟動影像程式
 
-依照使用的相機，擇一執行。
+雙擊 `run.bat`，在視窗中擇一輸入。
 
-Orbbec Gemini 2：
+**YOLO 人物追蹤**
 
-```powershell
-py -3.12 HSV_UDP_sender_adpative_gemini2_v2.py
+```bat
+python UDP_sender_yolopeople_arduCam_v2.py
 ```
 
-Arducam B0495：
+| 操作 | 功能 |
+|---|---|
+| 不操作 | 自動鎖定畫面中最大的人 |
+| 滑鼠左鍵點人物 | 改為追蹤那個人 |
+| `R` | 放開目標，重新自動選擇 |
+| `Q` | 離開 |
 
-```powershell
-py -3.12 HSV_UDP_sender_adpative_arduCam_v2.py
+**HSV 顏色追蹤**
+
+```bat
+python UDP_sender_adpative_HSV_arduCam_v2.py
+```
+```bat
+python UDP_sender_adpative_HSV_gemini2_v2.py
 ```
 
-| 項目 | Gemini 2 | Arducam B0495 |
-|---|---|---|
-| 解析度 / 格式 | 640x480 YUY2 | 960x600 YUY2 |
-| 相機 FPS | 60 | 80 |
-| 追蹤中實測 FPS | 約 57–60 | 約 66–73 |
-| UDP 誤差縮放 | x0.5 | x0.333 |
-
-在 Video 視窗用滑鼠拖曳選取目標顏色，出現 `TARGET FOUND` 即可。`R` 清除目標，`Q` 離開。
+| 操作 | 功能 |
+|---|---|
+| 滑鼠拖曳 | 選取目標顏色，出現 `TARGET FOUND` 即可 |
+| `R` | 清除目標 |
+| `Q` | 離開 |
 
 建議使用顏色鮮明的目標，並避開膚色與木頭色。
 
-### 2. 啟動控制程式
+### 2. 啟動馬達控制
 
-先把 Tilt 擺到中間位置，再另開一個終端機：
+先把 Tilt 擺到中間位置，再雙擊一次 `run.bat` 開啟第二個視窗：
 
-```powershell
-py -3.12 PID_UDP_ZDT_TILT_RPM.py
+```bat
+python UDP_PID_ZDT_TILT_RPM.py
 ```
 
 | 按鍵 | 功能 |
@@ -101,16 +162,29 @@ py -3.12 PID_UDP_ZDT_TILT_RPM.py
 | `Space` | 立即停止兩軸，並切回手動 |
 | `Esc` | 結束程式 |
 
+確認影像端已鎖定正確的目標，再按 `A`。
+
+### 3. 網頁監看與錄影（YOLO 版）
+
+執行 YOLO 程式後，用瀏覽器開啟 http://127.0.0.1:5000 ，可看到即時影像與追蹤數值。
+
+- **錄影**：按「開始錄影」與「停止錄影」，影片存在電腦的 `recordings` 資料夾（約 130 MB／分鐘）。錄滿 30 分鐘或磁碟剩不到 2 GB 會自動停止。
+- **關掉網頁不會停止錄影**。結束程式請按 `Q`，影片才會正常存檔。
+- **用手機觀看**：把 `UDP_sender_yolopeople_arduCam_v2.py` 的 `WEB_HOST` 改成 `"0.0.0.0"`，手機連同一個 Wi-Fi，開啟 `http://電腦的IP:5000`。
+
+> **注意**：網頁沒有密碼。設成 `0.0.0.0` 後，同一個網路的人都能觀看與錄影，請勿在公共網路使用，也不要設定路由器連接埠轉發。
+
 ## 安全注意事項
 
-- **按鍵是全域偵測**：在其他視窗打字按到 `A`，也會啟動追蹤。不用時請關閉程式。
+- **按鍵是全域偵測**：在其他視窗打字按到 `A`，也會啟動追蹤。不用時請關閉馬達控制程式。
+- **YOLO 版會追人**：自動追蹤時，有人走進畫面就可能被鎖定並讓馬達轉動。只想追蹤點選的人，把 `AUTO_SELECT` 改成 `False`。
 - **速度模式下，程式當掉或 USB 線脫落時，馬達會繼續轉**，軟體限位也會失效。測試時請把手放在電源開關旁。
 - Tilt 限位是以**啟動時的位置**為中心 ±45°，請依機構修改 `TILT_MIN_DEG` 與 `TILT_MAX_DEG`。
 - 手動 Pan 預設為 300 RPM，第一次測試請先調低 `PAN_VELOCITY`。
 
 ## 參數調整
 
-以下參數都在 `PID_UDP_ZDT_TILT_RPM.py`：
+馬達控制（`UDP_PID_ZDT_TILT_RPM.py`）：
 
 | 參數 | 預設值 | 說明 |
 |---|---|---|
@@ -121,13 +195,22 @@ py -3.12 PID_UDP_ZDT_TILT_RPM.py
 | `DEADBAND` | 6 | 誤差在此範圍內不動作（px） |
 | `PAN_INVERT` / `TILT_INVERT` | `True` / `False` | 追蹤方向相反時切換 |
 
+YOLO 人物追蹤（`UDP_sender_yolopeople_arduCam_v2.py`）：
+
+| 參數 | 預設值 | 說明 |
+|---|---|---|
+| `AUTO_SELECT` | `True` | 沒有目標時，自動鎖定最大的人 |
+| `AIM_Y` | 0.5 | 瞄準人物框的高度：0 = 頂端，0.5 = 中心 |
+| `ACQUIRE_CONF` | 0.50 | 鎖定新目標所需的信心度 |
+| `WEB_ENABLED` | `True` | 是否啟動網頁監看 |
+
 調整順序：
 
 1. 先確認方向。如果越追越遠，按 `Space` 停止，再切換對應的 `INVERT`。
 2. 追得太慢，KP 每次加 0.05。
 3. 來回震盪，KP 降低約三成。
 
-更換相機後，視角與安裝方向可能不同，請先低速確認追蹤方向，再重新調整 KP。
+更換相機或影像程式後，視角與更新率可能不同，請先低速確認追蹤方向，再重新調整 KP。
 
 ## UDP 封包格式
 
@@ -141,6 +224,17 @@ py -3.12 PID_UDP_ZDT_TILT_RPM.py
 
 誤差會先換算成畫面寬度 320 px 的尺度再送出：Gemini 2 為畫面顯示值的 1/2，Arducam B0495 為 1/3。同樣的資料也會送到 15006 埠，供繪圖程式使用。
 
+## 常見問題
+
+| 狀況 | 處理方式 |
+|---|---|
+| 顯示無法使用 CUDA | 用 `run.bat` 啟動環境；仍不行就重新安裝 CUDA 版 PyTorch |
+| 找不到攝影機 | 檢查 USB 連線與 `CAMERA_NAME`，並關閉其他使用相機的程式 |
+| 找不到模型檔 | 執行安裝步驟 4，把 `yolo26n.pt` 放在程式資料夾 |
+| `run.bat` 中文亂碼 | 檔案需維持 ANSI（Big5）編碼，不要存成 UTF-8 |
+
 ## 授權
 
-本專案採用 [MIT License](LICENSE)。
+本專案的程式採用 [MIT License](LICENSE)。
+
+YOLO 版使用的 [Ultralytics](https://github.com/ultralytics/ultralytics) 套件與模型採用 AGPL-3.0 授權，不包含在本專案中，使用時請遵守其條款。
