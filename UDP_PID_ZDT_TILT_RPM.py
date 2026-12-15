@@ -9,10 +9,13 @@
 # =========================================================
 
 import math
+import msvcrt
+import os
 import socket
 import time
 
 import keyboard
+from serial.tools import list_ports
 from simple_pid import PID
 
 from zdt_dual import ZDTDualMotor
@@ -22,7 +25,7 @@ from zdt_dual import ZDTDualMotor
 # 1. 通訊設定
 # =========================================================
 
-COM_PORT = "COM5"
+# The COM port is selected by the user at startup
 
 TILT_ADDR = 1
 PAN_ADDR = 2
@@ -62,7 +65,14 @@ PAN_AUTO_ACCELERATION = 200
 TILT_AUTO_MAX_RPM = 40
 TILT_AUTO_ACCELERATION = 200
 
-# Tilt limits in motor degrees, relative to the power-on position
+# ---------- 啟動時設定 Home，按 Q 離開時反向走回 ----------
+HOME_STEPS = 255            # Tilt moves this many pulses, then that is home
+HOME_DIR = TILT_UP_DIR      # Use TILT_DOWN_DIR to move down instead
+HOME_MOVE_RPM = 30
+HOME_MOVE_ACCELERATION = 20
+HOME_TIMEOUT = 5.0          # Give up if the move is not finished (s)
+
+# Tilt limits in motor degrees, relative to the home position
 TILT_MIN_DEG = -45.0
 TILT_MAX_DEG = 45.0
 TILT_BRAKE = 0.8            # Max RPM per remaining degree, slows near a limit
@@ -79,10 +89,46 @@ KP_TILT, KI_TILT, KD_TILT = 0.20, 0.0, 0.0      # pixel -> RPM
 
 DEADBAND = 6                # No correction inside this error (pixel)
 
+PARK_KEY = "q"              # Go home, undo HOME_STEPS, then exit (Q = q)
+EXIT_KEY = "esc"            # Exit at once without moving
+
 
 # =========================================================
 # 4. 馬達通訊
 # =========================================================
+
+def select_com_port():
+    """List the COM ports and let the user choose; return None to quit."""
+
+    while True:
+        ports = sorted(list_ports.comports(),
+                       key=lambda p: (len(p.device), p.device))
+
+        print("\n========== COM PORT 列表 ==========")
+        for port in ports:
+            print(f"  {port.device} : {port.description}")
+        if not ports:
+            print("  找不到 COM port，請檢查 USB 連線")
+        print("===================================", flush=True)
+
+        example = ports[0].device[3:] if ports else "5"
+        answer = input(f"請選擇 port 號（例如 {example}，R=重新搜尋，Q=離開）：")
+        answer = answer.strip().upper()
+
+        if answer == "Q":
+            return None
+        if answer in ("R", ""):
+            continue
+
+        # Accept both "5" and "COM5"
+        name = answer if answer.startswith("COM") else "COM" + answer
+        for port in ports:
+            if port.device.upper() == name:
+                print(f"已選擇 {port.device}")
+                return port.device
+
+        print(f"沒有 {name}，請重新選擇。")
+
 
 class QuietZDTMotor(ZDTDualMotor):
     """ZDTDualMotor without per-command printing, which slows the loop."""
@@ -231,11 +277,12 @@ class Gimbal:
         self.pan = Axis(motor, PAN_ADDR, PAN_RIGHT_DIR, PAN_LEFT_DIR)
         self.tilt = Axis(motor, TILT_ADDR, TILT_UP_DIR, TILT_DOWN_DIR)
 
-        self.tilt_origin = 0.0      # Encoder angle at power-on
+        self.tilt_origin = 0.0      # Encoder angle at home
         self.tilt_raw = 0.0         # Encoder angle relative to the origin
         self.tilt_sign = None       # Encoder sign for "up", learned on first move
         self.tilt_start = 0.0       # tilt_raw when the current move started
         self.tilt_target_rpm = 0.0  # Latest tilt PID output
+        self.deg_per_step = None    # Measured during the first home move
 
         # sample_time=None: compute on every call, once per new image
         self.pid_pan = PID(
@@ -248,7 +295,97 @@ class Gimbal:
     def enable(self):
         self.motor.motor_enable(TILT_ADDR)
         self.motor.motor_enable(PAN_ADDR)
+
+    def move_steps(self, direction, steps, cancel_keys, min_degrees):
+        """Move tilt by a number of pulses and wait until it stands still.
+
+        Return the encoder movement in degrees, or None if cancelled.
+        """
+
+        start_angle = last_angle = self.motor.read_position(TILT_ADDR)
+
+        self.motor.position_control(
+            address=TILT_ADDR,
+            direction=direction,
+            velocity=HOME_MOVE_RPM,
+            acceleration=HOME_MOVE_ACCELERATION,
+            pulses=steps,
+            relative=True,
+            sync=False)
+
+        begin = still_since = time.monotonic()
+
+        while True:
+            time.sleep(0.02)
+
+            if any(keyboard.is_pressed(key) for key in cancel_keys):
+                self.motor.motor_stop(TILT_ADDR)
+                return None
+
+            now = time.monotonic()
+            angle = self.motor.read_position(TILT_ADDR)
+
+            if abs(angle - last_angle) > 0.1:
+                last_angle = angle
+                still_since = now
+
+            moved = angle - start_angle
+            still = now - still_since
+
+            # Finished: it has moved far enough, and then stayed still
+            if abs(moved) >= min_degrees and still > 0.3:
+                return moved
+
+            if still > 1.5 or now - begin > HOME_TIMEOUT:
+                raise RuntimeError("Tilt 沒有走到指定位置，請檢查馬達與機構")
+
+    def move_to_home(self):
+        """Move tilt by HOME_STEPS and use that position as home.
+
+        Return False if the user cancelled.
+        """
+
+        moved = self.move_steps(HOME_DIR, HOME_STEPS,
+                                ("space", PARK_KEY, EXIT_KEY), 1.0)
+        if moved is None:
+            return False
+
         self.tilt_origin = self.motor.read_position(TILT_ADDR)
+        self.tilt_raw = self.tilt_start = 0.0
+        self.deg_per_step = abs(moved) / HOME_STEPS
+
+        # The encoder sign for "up" is now known
+        up = moved if HOME_DIR == TILT_UP_DIR else -moved
+        self.tilt_sign = 1 if up > 0 else -1
+
+        print(f"Tilt 已移動 {HOME_STEPS} 步（{abs(moved):.1f} 度），"
+              "目前位置設為 Home")
+        return True
+
+    def park(self):
+        """Return to home, then undo HOME_STEPS. Space or Esc cancels."""
+
+        self.stop_all()
+        time.sleep(0.3)             # Let the motor stand still first
+
+        self.tilt_raw = self.motor.read_position(TILT_ADDR) - self.tilt_origin
+        angle = self.tilt_deg
+        back_dir = TILT_DOWN_DIR if HOME_DIR == TILT_UP_DIR else TILT_UP_DIR
+
+        for text, direction, steps in (
+                ("Tilt 回到 Home",
+                 TILT_DOWN_DIR if angle > 0 else TILT_UP_DIR,
+                 round(abs(angle) / self.deg_per_step)),
+                (f"Tilt 走 -{HOME_STEPS} 步", back_dir, HOME_STEPS)):
+            print(text)
+            if steps == 0:
+                continue
+            if self.move_steps(direction, steps, ("space", EXIT_KEY),
+                               0.8 * steps * self.deg_per_step) is None:
+                print("已取消歸位，Tilt 停在目前位置")
+                return
+
+        print("Tilt 已回到啟動前的位置")
 
     # ---------- Tilt：速度模式 + 實際角度限位 ----------
 
@@ -322,7 +459,7 @@ class Gimbal:
         if mode != self.mode:
             self.mode = mode
             print("\n模式：" + {"AUTO": "自動 PID 追蹤", "MANUAL": "手動",
-                              "HOME": "Tilt 回到啟動位置"}[mode])
+                              "HOME": "Tilt 回到 Home 位置"}[mode])
             self.stop_all()
 
     def manual(self, right, left, up, down):
@@ -390,15 +527,18 @@ def print_help():
     print("M      ：手動控制")
     print("← →    ：Pan 連續轉動（手動）")
     print("↑ ↓    ：Tilt 連續轉動（手動，有限位）")
-    print("Home   ：Tilt 回到啟動位置，並切回手動")
+    print("Home   ：Tilt 回到 Home 位置，並切回手動")
     print("Space  ：立即停止兩軸，並切回手動")
-    print("Esc    ：結束程式")
+    print(f"Q      ：Tilt 回 Home、再走 -{HOME_STEPS} 步，然後結束程式")
+    print("Esc    ：立即停止並結束程式（不歸位）")
     print("YOLO 版鎖定人物時會自動切到 A，解除鎖定時切回 M")
     print("注意：按鍵為全域偵測，在其他視窗打字也會觸發")
     print("==================================\n")
 
 
 def control_loop(gimbal, receiver):
+    """Return True when the user asked to park tilt before exiting."""
+
     previous_home = False
     errors = 0
     next_print = 0.0
@@ -408,7 +548,10 @@ def control_loop(gimbal, receiver):
     receiver.poll()
     receiver.take_mode_request()
 
-    while not pressed("esc"):
+    while not pressed(EXIT_KEY):
+        if pressed(PARK_KEY):
+            return True
+
         start = time.monotonic()
         updated = receiver.poll()
         # Taken every loop, so a request during Space or Home is dropped
@@ -446,7 +589,7 @@ def control_loop(gimbal, receiver):
 
         except DirectionError as e:
             print(f"\n{e}，程式停止。請檢查 Tilt 機構與接線。")
-            return
+            return False
 
         except Exception as e:
             errors += 1
@@ -460,7 +603,7 @@ def control_loop(gimbal, receiver):
             print(f"\n馬達通訊錯誤 ({errors}/{MAX_COMM_ERRORS})：{e}")
             if errors >= MAX_COMM_ERRORS:
                 print("連續通訊失敗，程式結束。")
-                return
+                return False
 
         if gimbal.mode == "AUTO" and start >= next_print:
             next_print = start + 0.5
@@ -471,8 +614,17 @@ def control_loop(gimbal, receiver):
 
         time.sleep(max(0.0, LOOP_PERIOD - (time.monotonic() - start)))
 
+    return False
+
 
 def main():
+    # Show which copy is running, then always ask for the port first
+    print(f"執行檔案：{os.path.abspath(__file__)}")
+    com_port = select_com_port()
+    if com_port is None:
+        print("程式結束")
+        return
+
     # Bind UDP first: if the port is busy, the motors are never enabled
     try:
         receiver = ErrorReceiver()
@@ -484,14 +636,19 @@ def main():
     gimbal = None
 
     try:
-        motor = QuietZDTMotor(COM_PORT, timeout=0.1)
+        motor = QuietZDTMotor(com_port, timeout=0.1)
         gimbal = Gimbal(motor)
         gimbal.enable()
         time.sleep(0.5)
 
-        print("馬達已啟用，目前位置視為 Tilt 原點")
+        print(f"馬達已啟用，Tilt 即將移動 {HOME_STEPS} 步（Space / Q 取消）")
+        if not gimbal.move_to_home():
+            print("已取消")
+            return
+
         print_help()
-        control_loop(gimbal, receiver)
+        if control_loop(gimbal, receiver):
+            gimbal.park()
 
     except KeyboardInterrupt:
         print("\n使用者中斷程式")
@@ -504,6 +661,10 @@ def main():
         if motor is not None:
             motor.close()
         receiver.close()
+
+        # Discard typed control keys, so they do not appear at the prompt
+        while msvcrt.kbhit():
+            msvcrt.getwch()
         print("程式結束")
 
 
