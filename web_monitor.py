@@ -5,7 +5,7 @@
     monitor.start()
     monitor.publish(frame, {"fps": 40.0})   # Call once per frame
     monitor.stop()
-網頁可以觀看、錄影、鎖定與解除鎖定目標。
+網頁可以觀看、錄影、鎖定與解除鎖定目標，以及開關偵測資訊。
 注意：YOLO 版鎖定目標時，會同時啟動馬達的自動追蹤。
 """
 
@@ -51,6 +51,8 @@ PAGE = """<!doctype html>
   #unlock { background: #9a5b00; }
   #start { background: #b3261e; }
   #stop { background: #3f5f8a; }
+  #overlay { background: #4a4f55; }
+  dl[hidden] { display: none; }
   button:disabled { background: #33383d !important; color: #8b9197; cursor: default; }
 </style>
 </head>
@@ -68,7 +70,10 @@ PAGE = """<!doctype html>
     <button id="stop" disabled>停止錄影</button>
     <span id="record" role="status"></span>
   </div>
-  <dl>
+  <div class="actions">
+    <button id="overlay" disabled>隱藏偵測資訊</button>
+  </div>
+  <dl id="data">
     <div><dt>FPS</dt><dd id="fps">-</dd></div>
     <div><dt>偵測處理 (ms)</dt><dd id="process_ms">-</dd></div>
     <div><dt>人數</dt><dd id="people">-</dd></div>
@@ -120,6 +125,29 @@ function showTarget(s) {
   $("target").textContent = s.target_message || (known ? "鎖定或點影像中的人，會啟動馬達追蹤" : "");
 }
 
+let overlay = true, overlayBusy = false;
+
+function showOverlay(s) {
+  if (overlayBusy) return;
+  overlay = s.overlay;
+  $("overlay").disabled = false;
+  $("overlay").textContent = overlay ? "隱藏偵測資訊" : "顯示偵測資訊";
+  $("data").hidden = !overlay;
+}
+
+$("overlay").onclick = async () => {
+  overlayBusy = true;
+  $("overlay").disabled = true;
+  let s = null;
+  try {
+    const r = await fetch("/overlay/" + (overlay ? "off" : "on"),
+                          {method: "POST", headers: {"X-Gimbal": "1"}});
+    if (r.ok) s = await r.json();
+  } catch (e) {}
+  overlayBusy = false;
+  if (s) showOverlay(s);    // Otherwise the next poll restores the button
+};
+
 async function target(action, point) {
   try {
     const r = await fetch("/target/" + action, {
@@ -158,11 +186,13 @@ async function poll() {
       $(k).textContent = s[k] ?? "-";
     showRecord(s);
     showTarget(s);
+    showOverlay(s);
   } catch (e) {
     offline = true;
     show("程式離線", "bad");
     $("start").disabled = $("stop").disabled = true;
     $("lock").disabled = $("unlock").disabled = true;
+    $("overlay").disabled = true;
     $("record").textContent = $("target").textContent = "";
   }
   setTimeout(poll, 500);
@@ -184,13 +214,15 @@ class WebMonitor:
 
         self.cond = threading.Condition()
         self.frame = None
+        self.record_frame = None
         self.frame_id = 0
         self.frame_time = None
         self.status = {}
         self.command = None
+        self.overlay = True         # Draw boxes and text on the image
         self.running = False
         self.server = None
-        self.recorder = VideoRecorder(self._latest_frame)
+        self.recorder = VideoRecorder(self._latest_record_frame)
 
         # JPEG is shared by all viewers, so extra viewers cost little
         self.jpeg_lock = threading.Lock()
@@ -225,14 +257,18 @@ class WebMonitor:
             print(f"其他裝置：http://<這台電腦的 IP>:{self.port}（沒有密碼保護）")
         return True
 
-    def publish(self, frame, status):
-        """Share the newest frame. The caller must not modify it afterwards."""
+    def publish(self, frame, status, record_frame=None):
+        """Share the newest frame. The caller must not modify it afterwards.
+
+        record_frame: optional image to record instead, e.g. in full size
+        """
 
         if not self.running:
             return
 
         with self.cond:
             self.frame = frame
+            self.record_frame = frame if record_frame is None else record_frame
             self.frame_id += 1
             self.frame_time = time.monotonic()
             self.status = status
@@ -261,9 +297,9 @@ class WebMonitor:
 
     # ---------- 網頁伺服器 ----------
 
-    def _latest_frame(self):
+    def _latest_record_frame(self):
         with self.cond:
-            return self.frame
+            return self.record_frame
 
     def _encode(self, frame, frame_id):
         with self.jpeg_lock:
@@ -315,6 +351,7 @@ class WebMonitor:
                 data = dict(self.status)
                 seen = self.frame_time
             data["age"] = None if seen is None else time.monotonic() - seen
+            data["overlay"] = self.overlay
             data.update(self.recorder.status())
             return jsonify(data)
 
@@ -345,6 +382,13 @@ class WebMonitor:
             with self.cond:
                 self.command = (action, point)
             return jsonify(ok=True)
+
+        @app.post("/overlay/<state>")
+        def overlay(state):
+            if state not in ("on", "off"):
+                abort(404)
+            self.overlay = state == "on"
+            return jsonify(overlay=self.overlay)
 
         @app.post("/record/<action>")
         def record(action):

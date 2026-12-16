@@ -1,10 +1,12 @@
 """
 YOLO 人物追蹤（Arducam B0495 + CUDA）
 偵測人物並以 UDP 送出 status,dx,dy，格式與 UDP_sender_adpative_HSV_arduCam_v2.py 相同。
+相機以最高解析度擷取：縮小的畫面用來偵測與顯示，原始畫面用來錄影。
 """
 
 import math
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -27,10 +29,25 @@ except ImportError:
 # Select the camera by name: numeric IDs may change after re-plugging
 CAMERA_NAME = "Arducam B0495 (USB3 2.3MP)"
 CAMERA_ID = 0               # Used only when pygrabber is not installed
+CAMERA_FOURCC = "YUY2"
+
+# Small image for detection, tracking, display and the web page
 FRAME_WIDTH = 960
 FRAME_HEIGHT = 600
-CAMERA_FOURCC = "YUY2"
-CAMERA_FPS = 80
+
+# True : capture 1920x1200 @50, record the full-size image
+# False: capture 960x600 @80 for the fastest tracking, record that image
+# The web page button decides whether boxes and text are shown and recorded
+RECORD_HIGH_RES = True
+
+if RECORD_HIGH_RES:
+    CAPTURE_WIDTH, CAPTURE_HEIGHT, CAMERA_FPS = 1920, 1200, 50
+else:
+    CAPTURE_WIDTH, CAPTURE_HEIGHT, CAMERA_FPS = 960, 600, 80
+
+# No new image for this long means the camera stalled, so it is reopened
+STALL_SECONDS = 0.5
+SHOW_FPS = 25               # Window refresh rate; tracking is not limited by it
 
 # Mirror the image left-right (display, selection and detection)
 MIRROR_IMAGE = False
@@ -55,7 +72,7 @@ UDP_ERROR_SCALE = 320 / FRAME_WIDTH
 
 MODEL_PATH = Path(__file__).resolve().parent / "yolo26n.pt"
 DEVICE = "cuda:0"
-IMAGE_SIZE = 640
+IMAGE_SIZE = 640            # Smaller was not faster here, and misses far people
 PERSON_CLASS = 0            # COCO class 0 = person
 
 ACQUIRE_CONF = 0.50         # Confidence needed to lock a new person
@@ -63,7 +80,9 @@ TRACK_CONF = 0.25           # Lower limit once locked (hysteresis)
 
 AUTO_SELECT = True          # Lock the largest person when nobody is selected
 LOCK_STARTS_PID = True      # Locking by click or web page starts the motors
-AIM_Y = 0.5                 # Aim point in the box: 0 = top, 0.5 = center
+# Aim point height in the person box, the point the PID keeps centered:
+# 0.0 = top of the head, 0.3 = chest, 0.5 = middle, 1.0 = feet
+AIM_Y = 0.4
 
 GATE_SCALE = 0.6            # Search radius relative to the box size
 GATE_MIN = 60               # Minimum search radius (px)
@@ -173,7 +192,7 @@ def get_fourcc(cap):
     return "".join(chr((value >> (8 * i)) & 0xFF) for i in range(4))
 
 
-def open_camera():
+def open_camera(width=CAPTURE_WIDTH, height=CAPTURE_HEIGHT, fps=CAMERA_FPS):
     """Open the Arducam B0495 camera; return None on failure."""
 
     camera_id = find_camera_id(CAMERA_NAME)
@@ -192,32 +211,91 @@ def open_camera():
         return None
 
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*CAMERA_FOURCC))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-    cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Reduce latency if supported
 
     # Read back what the driver actually applied
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    actual_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     driver_fps = cap.get(cv2.CAP_PROP_FPS)
     fourcc = get_fourcc(cap)
 
     print("\n========== CAMERA ==========")
     print(f"Camera       : {CAMERA_NAME} (ID={camera_id})")
-    print(f"Resolution   : {width}x{height}")
+    print(f"Resolution   : {actual_width}x{actual_height}")
     print(f"FOURCC       : {fourcc}")
     print(f"Driver FPS   : {driver_fps:.2f}")
     print("============================")
 
     if (
-        (width, height) != (FRAME_WIDTH, FRAME_HEIGHT)
+        (actual_width, actual_height) != (width, height)
         or fourcc != CAMERA_FOURCC
-        or abs(driver_fps - CAMERA_FPS) > 1
+        or abs(driver_fps - fps) > 1
     ):
         print("警告：攝影機實際設定與要求不同。")
 
     return cap
+
+
+def reopen_camera():
+    """Restart a stalled camera; return None on failure."""
+
+    # Reopening at the same size may stay stalled; switching the size resets it
+    if RECORD_HIGH_RES:
+        cap = open_camera(960, 600, 80)
+        if cap is None:
+            return None
+        cap.read()
+        cap.release()
+
+    return open_camera()
+
+
+class CameraReader:
+    """Read the camera in the background and keep only the newest image."""
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.cond = threading.Condition()
+        self.frame = None
+        self.stalled = False
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        first = True
+        while self.running:
+            start = time.perf_counter()
+            ok, frame = self.cap.read()
+            # DirectShow returns the old image after a timeout, so check the
+            # time too. The first read is slow because the camera is starting.
+            late = time.perf_counter() - start > STALL_SECONDS and not first
+            first = False
+
+            with self.cond:
+                if not ok or late:
+                    self.stalled = True
+                    self.frame = None
+                    self.cond.notify_all()
+                    return
+                self.frame = frame
+                self.cond.notify_all()
+
+    def read(self):
+        """Wait for a new image; return None when there is none in time."""
+        with self.cond:
+            self.cond.wait_for(
+                lambda: self.frame is not None or self.stalled, STALL_SECONDS)
+            frame, self.frame = self.frame, None
+            return frame
+
+    def close(self):
+        self.running = False
+        self.thread.join(5)
+        self.cap.release()
 
 
 # =========================================================
@@ -399,26 +477,35 @@ def on_mouse(event, x, y, flags, param):
 # =========================================================
 
 def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
+    """Draw boxes and text; works on the small and the full-size image."""
+
     height, width = frame.shape[:2]
     center = (width // 2, height // 2)
+    scale = width / FRAME_WIDTH     # Positions are in small-image pixels
+
+    def px(value):
+        return max(1, int(round(value * scale)))
+
+    def corners(box):
+        x1, y1, x2, y2 = (box[:4] * scale).astype(int).tolist()
+        return (x1, y1), (x2, y2)
 
     def text(message, row, color):
-        cv2.putText(frame, message, (10, 30 * row),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        cv2.putText(frame, message, (px(10), px(30 * row)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, color, px(2))
 
-    cv2.drawMarker(frame, center, (255, 255, 0), cv2.MARKER_CROSS, 30, 2)
+    cv2.drawMarker(frame, center, (255, 255, 0), cv2.MARKER_CROSS,
+                   px(30), px(2))
 
     # Everyone in grey, the locked person in red
     for person in people:
-        x1, y1, x2, y2 = person[:4].astype(int).tolist()
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (160, 160, 160), 1)
+        cv2.rectangle(frame, *corners(person), (160, 160, 160), px(1))
 
     if detected:
-        x1, y1, x2, y2 = tracker.box.astype(int).tolist()
-        target = tuple(int(round(v)) for v in tracker.aim)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
-        cv2.circle(frame, target, 6, (0, 255, 0), -1)
-        cv2.line(frame, center, target, (255, 0, 255), 2)
+        target = tuple(int(round(v * scale)) for v in tracker.aim)
+        cv2.rectangle(frame, *corners(tracker.box), (0, 0, 255), px(2))
+        cv2.circle(frame, target, px(6), (0, 255, 0), -1)
+        cv2.line(frame, center, target, (255, 0, 255), px(2))
         text("HOLD" if tracker.missed else "PERSON LOCKED", 1, (0, 255, 0))
         text(f"dx={dx:.1f}, dy={dy:.1f}  Conf={tracker.conf:.2f}",
              2, (0, 255, 0))
@@ -476,6 +563,7 @@ def main():
     if cap is None:
         return
 
+    reader = CameraReader(cap)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tracker = PersonTracker()
     monitor = WebMonitor(WEB_HOST, WEB_PORT)
@@ -495,25 +583,44 @@ def main():
     fps_start = time.perf_counter()
     web_message = ""
     web_message_until = 0.0
+    next_show = 0.0
 
     try:
         while True:
-            ok, frame = cap.read()
+            frame = reader.read()
 
-            if not ok:
-                print("無法讀取攝影機畫面")
+            if frame is None:
+                # Stop the motors first: the last error is no longer valid
                 send_error(sock, 0, 0, False)
-                if cv2.waitKey(50) & 0xFF == ord("q"):
+
+                if reader.stalled:
+                    print("攝影機停止送出影像，重新開啟中...")
+                    reader.close()
+                    cap = reopen_camera()
+                    while cap is None:
+                        send_error(sock, 0, 0, False)
+                        if cv2.waitKey(1000) & 0xFF == ord("q"):
+                            return
+                        cap = reopen_camera()
+                    reader = CameraReader(cap)
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
                 continue
 
             start = time.perf_counter()  # Excludes camera waiting time
 
-            if frame.shape[:2] != (FRAME_HEIGHT, FRAME_WIDTH):
-                frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
-
             if MIRROR_IMAGE:
                 frame = cv2.flip(frame, 1)
+
+            # Keep the full-size image for recording
+            record_frame = frame if RECORD_HIGH_RES else None
+
+            if frame.shape[:2] != (FRAME_HEIGHT, FRAME_WIDTH):
+                frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT),
+                                   interpolation=cv2.INTER_AREA)
+            elif RECORD_HIGH_RES:
+                frame = frame.copy()    # Keep the two images separate
 
             people = detector.detect(frame)
             now = time.perf_counter()
@@ -563,9 +670,11 @@ def main():
                 process_total = 0.0
                 fps_start = time.perf_counter()
 
-            draw_overlay(frame, people, tracker, detected, dx, dy,
-                         fps, process_ms)
-            cv2.imshow("Video", frame)
+            if monitor.overlay:     # Switched on the web page
+                info = (people, tracker, detected, dx, dy, fps, process_ms)
+                draw_overlay(frame, *info)
+                if record_frame is not None and monitor.recorder.recording:
+                    draw_overlay(record_frame, *info)
             monitor.publish(frame, {
                 "fps": round(fps, 1),
                 "process_ms": round(process_ms, 1),
@@ -577,8 +686,13 @@ def main():
                 "conf": round(tracker.conf, 2) if detected else None,
                 "dx": round(dx, 1) if detected else None,
                 "dy": round(dy, 1) if detected else None,
-            })
+            }, record_frame)
 
+            # waitKey takes several ms, so do not call it for every image
+            if now < next_show:
+                continue
+            next_show = now + 1 / SHOW_FPS
+            cv2.imshow("Video", frame)
             key = cv2.waitKey(1) & 0xFF
 
             if key == ord("q"):
@@ -594,7 +708,7 @@ def main():
         send_mode(sock, "MANUAL")
         sock.close()
         monitor.stop()
-        cap.release()
+        reader.close()
         cv2.destroyAllWindows()
         print("YOLO 人物追蹤程式已結束")
 
