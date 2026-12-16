@@ -11,8 +11,9 @@
 ```text
 ┌─ 影像端（擇一執行）──────────────────────────┐
 │ UDP_sender_yolopeople_arduCam_v2.py    人物  │──► 網頁監看、鎖定、錄影
-│ UDP_sender_adpative_HSV_arduCam_v2.py  顏色  │    http://127.0.0.1:5000
-│ UDP_sender_adpative_HSV_gemini2_v2.py  顏色  │    （僅 YOLO 版）
+│ UDP_sender_yolopeople_gemini2_v2.py    人物  │    http://127.0.0.1:5000
+│ UDP_sender_adpative_HSV_arduCam_v2.py  顏色  │    （僅 YOLO 版）
+│ UDP_sender_adpative_HSV_gemini2_v2.py  顏色  │
 └──────────────────────────────────────────────┘
         │ UDP 127.0.0.1:15005   "status,dx,dy"、"MODE,AUTO"、"MODE,MANUAL"
         ▼
@@ -32,6 +33,7 @@ ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pa
 |---|---|---|---|
 | `run.bat` | 啟動 `yolo_cuda128` 環境、檢測函式庫、列出執行指令 | - | - |
 | `UDP_sender_yolopeople_arduCam_v2.py` | 用 YOLO26n 偵測並鎖定一個人，送出誤差；以低解析度追蹤、高解析度錄影，提供網頁監看 | Arducam B0495 | 是 |
+| `UDP_sender_yolopeople_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 是 |
 | `UDP_sender_adpative_HSV_arduCam_v2.py` | 用滑鼠選色，追蹤該顏色的目標，送出誤差 | Arducam B0495 | 否 |
 | `UDP_sender_adpative_HSV_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 否 |
 | `UDP_PID_ZDT_TILT_RPM.py` | 接收誤差，以速度模式（RPM）控制兩軸；含手動操作與 Tilt 限位 | - | 否 |
@@ -46,25 +48,33 @@ ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pa
 
 ### 影像程式比較
 
-| 項目 | YOLO + Arducam | HSV + Arducam | HSV + Gemini 2 |
-|---|---|---|---|
-| 相機解析度 / 格式 | 1920x1200 YUY2（縮成 960x600 追蹤） | 960x600 YUY2 | 640x480 YUY2 |
-| 相機 FPS | 50 | 80 | 60 |
-| 追蹤中實測 FPS | 約 43–46 | 約 66–73 | 約 57–60 |
-| 目標選擇 | 自動鎖定最大的人，或滑鼠點選 | 滑鼠拖曳選色 | 滑鼠拖曳選色 |
+| 項目 | YOLO + Arducam | YOLO + Gemini 2 | HSV + Arducam | HSV + Gemini 2 |
+|---|---|---|---|---|
+| 相機解析度（YUY2） | 1920x1200 | 1920x1080 | 960x600 | 640x480 |
+| 追蹤解析度 | 960x600 | 960x540 | 960x600 | 640x480 |
+| 相機 FPS | 50 | 60 | 80 | 60 |
+| 追蹤中實測 FPS | 約 43–46 | 約 42–49 | 約 66–73 | 約 57–60 |
+| 目標選擇 | 自動鎖定最大的人，或滑鼠點選 | 同左 | 滑鼠拖曳選色 | 滑鼠拖曳選色 |
 
 YOLO 的速度是在 RTX 3050 Laptop GPU 上測得。
 
 ### YOLO 版的雙解析度
 
 ```text
-相機 1920x1200 @50
-   ├─ 縮小成 960x600 → YOLO 偵測 → UDP → 馬達
-   │                 └→ 影像視窗、網頁
-   └─ 原始 1920x1200 → 錄影
+相機（高解析度）
+   ├─ 縮小 → YOLO 偵測 → UDP → 馬達
+   │      └→ 影像視窗、網頁
+   └─ 原始大小 → 錄影
 ```
 
-把 `RECORD_HIGH_RES` 改成 `False`，會改用 960x600 @80 擷取，錄影也是 960x600。相機在高解析度不穩定時可以使用。
+相機在高解析度不穩定時，把 `RECORD_HIGH_RES` 改成 `False`：
+
+| `RECORD_HIGH_RES` | Arducam | Gemini 2 |
+|---|---|---|
+| `True`（預設） | 擷取與錄影 1920x1200 @50 | 擷取與錄影 1920x1080 @60 |
+| `False` | 擷取與錄影 960x600 @80 | 擷取 1280x720 @60，錄影 960x540 |
+
+錄影檔固定為 30 FPS。
 
 ## 執行環境
 
@@ -129,6 +139,9 @@ python -m pip install opencv-python numpy pygrabber pyserial keyboard simple-pid
 
 ```bat
 python UDP_sender_yolopeople_arduCam_v2.py
+```
+```bat
+python UDP_sender_yolopeople_gemini2_v2.py
 ```
 
 | 操作 | 功能 |
@@ -197,7 +210,7 @@ HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選�
 | 鎖定 | 鎖定畫面中最大的人，並**啟動馬達自動追蹤**；已鎖定時沿用目前的人 |
 | 點影像中的人 | 改為鎖定那個人，並**啟動馬達自動追蹤** |
 | 解除鎖定 | 放開目標、停止馬達並切回手動；不會自動再鎖定，直到再次鎖定或點選人物 |
-| 開始錄影 / 停止錄影 | 以 1920x1200、30 FPS 錄影 |
+| 開始錄影 / 停止錄影 | 以相機的高解析度、30 FPS 錄影 |
 | 隱藏 / 顯示偵測資訊 | 開關人物框、瞄準點、文字與網頁數據；影像視窗與錄影會一起切換，不影響追蹤 |
 
 鎖定與馬達的連動規則：
@@ -212,10 +225,10 @@ HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選�
 
 **「解除鎖定」不是緊急停止**，需要確實停下馬達時，請按 `Space` 或關閉電源。
 
-- **錄影檔**：影片存在電腦的 `recordings` 資料夾（1920x1200 約 490 MB／分鐘，960x600 約 120 MB／分鐘）。錄滿 30 分鐘或磁碟剩不到 2 GB 會自動停止。
+- **錄影檔**：影片存在電腦的 `recordings` 資料夾（高解析度約 460–490 MB／分鐘，960x600 約 120 MB／分鐘）。錄滿 30 分鐘或磁碟剩不到 2 GB 會自動停止。
 - **偵測資訊錄進影片後無法移除**。需要乾淨的影片時，請先按「隱藏偵測資訊」。錄影中也可以切換，每次啟動程式預設為顯示。
 - **關掉網頁不會停止錄影**。結束程式請按 `Q`，影片才會正常存檔。
-- **用手機觀看**：把 `UDP_sender_yolopeople_arduCam_v2.py` 的 `WEB_HOST` 改成 `"0.0.0.0"`，手機連同一個 Wi-Fi，開啟 `http://電腦的IP:5000`。
+- **用手機觀看**：把所用 YOLO 程式的 `WEB_HOST` 改成 `"0.0.0.0"`，手機連同一個 Wi-Fi，開啟 `http://電腦的IP:5000`。
 
 > **注意**：網頁沒有密碼。設成 `0.0.0.0` 後，同一個網路的人都能觀看、錄影，**並讓馬達轉動**，請勿在公共網路使用，也不要設定路由器連接埠轉發。
 
@@ -245,14 +258,14 @@ HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選�
 | `DEADBAND` | 6 | 誤差在此範圍內不動作（px） |
 | `PAN_INVERT` / `TILT_INVERT` | `True` / `False` | 追蹤方向相反時切換 |
 
-YOLO 人物追蹤（`UDP_sender_yolopeople_arduCam_v2.py`）：
+YOLO 人物追蹤（兩個 `UDP_sender_yolopeople_*.py` 相同，需分別修改）：
 
 | 參數 | 預設值 | 說明 |
 |---|---|---|
 | `AUTO_SELECT` | `True` | 沒有目標時，自動鎖定最大的人 |
 | `LOCK_STARTS_PID` | `True` | 主動鎖定時，是否同時啟動馬達自動追蹤 |
-| `AIM_Y` | 0.3 | 追蹤點在人物框的高度：0 = 頭頂，0.3 = 約胸口，0.5 = 中間，1 = 腳底 |
-| `RECORD_HIGH_RES` | `True` | 以 1920x1200 擷取與錄影；`False` 為 960x600 |
+| `AIM_Y` | 0.3 | 追蹤點在人物框的高度：0 = 頭頂，0.3 = 約胸口，0.5 = 中間，1 = 腳底。只拍到部分身體時，會依拍到的範圍計算 |
+| `RECORD_HIGH_RES` | `True` | 以高解析度擷取與錄影；`False` 為較低解析度 |
 | `STALL_SECONDS` | 0.5 | 相機超過這個秒數沒有新影像，就停止追蹤並重新開啟相機 |
 | `ACQUIRE_CONF` | 0.50 | 鎖定新目標所需的信心度 |
 | `WEB_ENABLED` | `True` | 是否啟動網頁監看 |
@@ -282,7 +295,7 @@ YOLO 版另外會送出模式切換封包：
 | `MODE,AUTO` | 切換到自動追蹤 |
 | `MODE,MANUAL` | 停止馬達並切回手動 |
 
-誤差會先換算成畫面寬度 320 px 的尺度再送出：Gemini 2 為畫面顯示值的 1/2，Arducam B0495 為 1/3。同樣的誤差資料也會送到 15006 埠，供繪圖程式使用。
+誤差會先換算成畫面寬度 320 px 的尺度再送出：HSV + Gemini 2 為畫面顯示值的 1/2，其他三個程式為 1/3。同樣的誤差資料也會送到 15006 埠，供繪圖程式使用。
 
 ## 常見問題
 
@@ -290,7 +303,7 @@ YOLO 版另外會送出模式切換封包：
 |---|---|
 | 顯示無法使用 CUDA | 用 `run.bat` 啟動環境；仍不行就重新安裝 CUDA 版 PyTorch |
 | 找不到攝影機 | 檢查 USB 連線與 `CAMERA_NAME`，並關閉其他使用相機的程式 |
-| 顯示「攝影機停止送出影像」 | 程式會自動重開相機，約需 5–6 秒。經常發生時，把相機直接接到電腦的 USB 3.0 孔（不經過 Hub）、換線，或把 `RECORD_HIGH_RES` 改成 `False` |
+| 顯示「攝影機停止送出影像」 | 程式會自動重開相機，約需 3–6 秒。經常發生時，把相機直接接到電腦的 USB 3.0 孔（不經過 Hub）、換線，或把 `RECORD_HIGH_RES` 改成 `False` |
 | 找不到模型檔 | 執行安裝步驟 4，把 `yolo26n.pt` 放在程式資料夾 |
 | 找不到 COM port | 檢查 USB 連線與 CH340 驅動程式，在選單按 `R` 重新搜尋 |
 | 顯示 UDP 15005 無法使用 | 另一個馬達程式還開著，請先關閉 |

@@ -26,6 +26,7 @@ echo.
 echo ========== 可執行的程式 ==========
 echo 影像程式一次只開一個：
 echo   python UDP_sender_yolopeople_arduCam_v2.py    （網頁監看 http://127.0.0.1:5000）
+echo   python UDP_sender_yolopeople_gemini2_v2.py    （網頁監看 http://127.0.0.1:5000）
 echo   python UDP_sender_adpative_HSV_arduCam_v2.py
 echo   python UDP_sender_adpative_HSV_gemini2_v2.py
 echo 馬達控制，請另開一個視窗執行：
