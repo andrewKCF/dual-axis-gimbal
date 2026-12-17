@@ -25,7 +25,7 @@ PID_SECONDS = 2.0               # One finger: automatic PID tracking on/off
 
 GAP_SECONDS = 0.5               # A shorter dropout does not restart the timer
 MIN_SCORE = 0.4                 # Confidence needed for a gesture
-MAX_HAND_Y = 0.5                # Lowest hand position in the person box:
+MAX_HAND_Y = 0.4                # Lowest hand position in the person box:
                                 # 0 = top of the box, 1 = bottom
 CHECKS_PER_SECOND = 8
 MAX_IMAGE_SIZE = 640            # Larger person images are reduced to this
