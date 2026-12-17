@@ -16,6 +16,7 @@ import torch
 from ultralytics import YOLO
 
 from audio_recorder import choose_microphone
+from gesture_control import create_gesture_control
 from web_monitor import WebMonitor
 
 try:
@@ -59,6 +60,7 @@ UDP_IP = "127.0.0.1"
 UDP_PORT = 15005
 PLOT_IP = "127.0.0.1"
 PLOT_PORT = 15006
+COMMAND_PORT = 15007        # Key commands from the PID program
 
 # Web page monitor. "127.0.0.1" = this PC only, "0.0.0.0" = whole network
 WEB_ENABLED = True
@@ -162,6 +164,44 @@ def send_mode(sock, mode):
         print(f"通知 PID 切換模式：{mode}")
     except OSError as e:
         print(f"PID 模式切換傳送失敗：{e}")
+
+
+def toggle_pid(sock):
+    """Ask the PID program to switch automatic tracking on or off."""
+
+    # That program knows the real mode, which the keyboard can change too
+    try:
+        sock.sendto(b"MODE,TOGGLE", (UDP_IP, UDP_PORT))
+    except OSError as e:
+        print(f"PID 模式切換傳送失敗：{e}")
+
+
+def open_command_socket():
+    """Listen for key commands of the PID program; None when not possible."""
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("127.0.0.1", COMMAND_PORT))
+    except OSError as e:
+        sock.close()
+        print(f"UDP {COMMAND_PORT} 無法使用，I 鍵沒有作用：{e}")
+        return None
+    sock.setblocking(False)
+    return sock
+
+
+def overlay_toggled(sock):
+    """Return True when the I key was pressed since the last call."""
+
+    toggled = False
+    while sock is not None:
+        try:
+            data, _ = sock.recvfrom(64)
+        except OSError:             # Nothing more to read
+            break
+        if data == b"OVERLAY,TOGGLE":
+            toggled = not toggled
+    return toggled
 
 
 # =========================================================
@@ -479,8 +519,12 @@ def on_mouse(event, x, y, flags, param):
 # 畫面資訊
 # =========================================================
 
-def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
-    """Draw boxes and text; works on the small and the full-size image."""
+def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms,
+                 gesture_text, gesture_active, show_info):
+    """Draw boxes and text; works on the small and the full-size image.
+
+    show_info: False draws only the red gesture border
+    """
 
     height, width = frame.shape[:2]
     center = (width // 2, height // 2)
@@ -496,6 +540,14 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
     def text(message, row):
         cv2.putText(frame, message, (px(10), px(30 * row)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, TEXT_COLOR, px(2))
+
+    # Always visible while a gesture is seen
+    if gesture_active:
+        cv2.rectangle(frame, (0, 0), (width - 1, height - 1),
+                      (0, 0, 255), px(16))
+
+    if not show_info:
+        return
 
     cv2.drawMarker(frame, center, (255, 255, 0), cv2.MARKER_CROSS,
                    px(30), px(2))
@@ -520,6 +572,10 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
 
     text(f"FPS: {fps:.1f}  Process: {process_ms:.1f} ms  "
          f"People: {len(people)}", 3)
+
+    # Row 4 is the web address in the Video window
+    if gesture_text:
+        text(gesture_text, 5)
 
 
 # =========================================================
@@ -570,11 +626,15 @@ def main():
 
     reader = CameraReader(cap)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    command_sock = open_command_socket()
     tracker = PersonTracker()
     monitor = WebMonitor(WEB_HOST, WEB_PORT, microphone=microphone)
 
-    if WEB_ENABLED:
-        monitor.start()
+    gesture = None
+
+    if WEB_ENABLED and monitor.start():
+        gesture = create_gesture_control(
+            monitor.recorder, lambda: toggle_pid(sock))
 
     cv2.namedWindow("Video", cv2.WINDOW_NORMAL)
     cv2.setMouseCallback("Video", on_mouse)
@@ -677,11 +737,23 @@ def main():
                 process_total = 0.0
                 fps_start = time.perf_counter()
 
-            if monitor.overlay:     # Switched on the web page
-                info = (people, tracker, detected, dx, dy, fps, process_ms)
-                draw_overlay(frame, *info)
-                if record_frame is not None and monitor.recorder.recording:
-                    draw_overlay(record_frame, *info)
+            # Before drawing, so the boxes do not cover the hands
+            if gesture is not None:
+                image = frame if record_frame is None else record_frame
+                gesture.submit(image, tracker.box if detected else None,
+                               image.shape[1] / FRAME_WIDTH)
+
+            # Switched by the I key of the PID program or by the web page
+            if overlay_toggled(command_sock):
+                monitor.overlay = not monitor.overlay
+                print("偵測資訊：" + ("顯示" if monitor.overlay else "隱藏"))
+
+            info = (people, tracker, detected, dx, dy, fps, process_ms,
+                    gesture.text if gesture is not None else "",
+                    gesture is not None and gesture.active, monitor.overlay)
+            draw_overlay(frame, *info)
+            if record_frame is not None and monitor.recorder.recording:
+                draw_overlay(record_frame, *info)
             monitor.publish(frame, {
                 "fps": round(fps, 1),
                 "process_ms": round(process_ms, 1),
@@ -719,11 +791,18 @@ def main():
                 tracker.auto = AUTO_SELECT
 
     finally:
+        # No gesture may start the motors while the program is closing
+        if gesture is not None:
+            gesture.running = False
         # Always tell the PID side that the target is gone
         send_error(sock, 0, 0, False)
         # The motors must not start by themselves when this program restarts
         send_mode(sock, "MANUAL")
         sock.close()
+        if command_sock is not None:
+            command_sock.close()
+        if gesture is not None:
+            gesture.stop()
         monitor.stop()
         reader.close()
         cv2.destroyAllWindows()

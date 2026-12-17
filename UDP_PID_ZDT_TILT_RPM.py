@@ -33,6 +33,7 @@ PAN_ADDR = 2
 # Must match the HSV sender
 UDP_IP = "127.0.0.1"
 UDP_PORT = 15005
+COMMAND_PORT = 15007        # Key commands to the YOLO programs
 UDP_TIMEOUT = 0.15          # No packet for this long = target lost (s)
 
 LOOP_PERIOD = 0.005         # Main loop period (s)
@@ -162,10 +163,11 @@ class QuietZDTMotor(ZDTDualMotor):
 class ErrorReceiver:
     """Receive 'status,dx,dy' packets and keep only the newest one.
 
-    'MODE,AUTO' and 'MODE,MANUAL' packets request a mode change.
+    'MODE,AUTO', 'MODE,MANUAL' and 'MODE,TOGGLE' packets request a mode change.
     """
 
-    MODE_REQUESTS = {b"MODE,AUTO": "AUTO", b"MODE,MANUAL": "MANUAL"}
+    MODE_REQUESTS = {b"MODE,AUTO": "AUTO", b"MODE,MANUAL": "MANUAL",
+                     b"MODE,TOGGLE": "TOGGLE"}
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -521,6 +523,19 @@ class Gimbal:
 # 7. 主迴圈
 # =========================================================
 
+def toggle_overlay():
+    """Ask the YOLO program to show or hide the detection information."""
+
+    try:
+        # Not the receiver socket: Windows reports a missing YOLO program as
+        # an error on the next receive
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(b"OVERLAY,TOGGLE", (UDP_IP, COMMAND_PORT))
+        print("切換偵測資訊")
+    except OSError as e:
+        print(f"偵測資訊切換傳送失敗：{e}")
+
+
 def print_help():
     print("\n========== ZDT 雙軸 RPM 追蹤 ==========")
     print("A      ：自動 PID 追蹤")
@@ -529,9 +544,11 @@ def print_help():
     print("↑ ↓    ：Tilt 連續轉動（手動，有限位）")
     print("Home   ：Tilt 回到 Home 位置，並切回手動")
     print("Space  ：立即停止兩軸，並切回手動")
+    print("I      ：顯示/隱藏偵測資訊與人物框（YOLO 版）")
     print(f"Q      ：Tilt 回 Home、再走 -{HOME_STEPS} 步，然後結束程式")
     print("Esc    ：立即停止並結束程式（不歸位）")
     print("YOLO 版鎖定人物時會自動切到 A，解除鎖定時切回 M")
+    print("YOLO 版對鏡頭比 1（食指）也會切換 A / M")
     print("注意：按鍵為全域偵測，在其他視窗打字也會觸發")
     print("==================================\n")
 
@@ -540,6 +557,7 @@ def control_loop(gimbal, receiver):
     """Return True when the user asked to park tilt before exiting."""
 
     previous_home = False
+    previous_info = False
     errors = 0
     next_print = 0.0
     pressed = keyboard.is_pressed
@@ -557,6 +575,12 @@ def control_loop(gimbal, receiver):
         # Taken every loop, so a request during Space or Home is dropped
         request = receiver.take_mode_request()
 
+        # Once per press; does not affect the motors
+        info = pressed("i")
+        if info and not previous_info:
+            toggle_overlay()
+        previous_info = info
+
         try:
             home = pressed("home")
 
@@ -572,6 +596,9 @@ def control_loop(gimbal, receiver):
                     gimbal.set_mode("MANUAL")
                 elif pressed("a"):
                     gimbal.set_mode("AUTO")
+                elif request == "TOGGLE":
+                    gimbal.set_mode("MANUAL" if gimbal.mode == "AUTO"
+                                    else "AUTO")
                 elif request is not None:
                     gimbal.set_mode(request)
 
