@@ -6,3 +6,5 @@ keyboard
 simple-pid
 flask
 ultralytics
+sounddevice
+imageio-ffmpeg

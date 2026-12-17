@@ -15,11 +15,11 @@ cd /d "%~dp0"
 
 echo ========== 檢測函式庫 ==========
 python -c "import torch; print('torch', torch.__version__, '/ CUDA:', torch.cuda.is_available())"
-python -c "import sys, importlib.util as u; m=[p for p,n in [('ultralytics','ultralytics'),('opencv-python','cv2'),('numpy','numpy'),('pyserial','serial'),('pygrabber','pygrabber'),('simple-pid','simple_pid'),('keyboard','keyboard'),('flask','flask')] if u.find_spec(n) is None]; print('Missing: '+' '.join(m) if m else 'All packages OK'); sys.exit(bool(m))"
+python -c "import sys, importlib.util as u; m=[p for p,n in [('ultralytics','ultralytics'),('opencv-python','cv2'),('numpy','numpy'),('pyserial','serial'),('pygrabber','pygrabber'),('simple-pid','simple_pid'),('keyboard','keyboard'),('flask','flask'),('sounddevice','sounddevice'),('imageio-ffmpeg','imageio_ffmpeg')] if u.find_spec(n) is None]; print('Missing: '+' '.join(m) if m else 'All packages OK'); sys.exit(bool(m))"
 
 if errorlevel 1 (
     echo 有缺少的函式庫，請執行：
-    echo   python -m pip install pygrabber simple-pid keyboard flask
+    echo   python -m pip install pygrabber simple-pid keyboard flask sounddevice imageio-ffmpeg
 )
 
 echo.

@@ -53,6 +53,7 @@ PAGE = """<!doctype html>
   #stop { background: #3f5f8a; }
   #overlay { background: #4a4f55; }
   dl[hidden] { display: none; }
+  #mic { color: #9aa0a6; font-size: 14px; }
   button:disabled { background: #33383d !important; color: #8b9197; cursor: default; }
 </style>
 </head>
@@ -69,6 +70,7 @@ PAGE = """<!doctype html>
     <button id="start" disabled>開始錄影</button>
     <button id="stop" disabled>停止錄影</button>
     <span id="record" role="status"></span>
+    <span id="mic"></span>
   </div>
   <div class="actions">
     <button id="overlay" disabled>隱藏偵測資訊</button>
@@ -94,6 +96,7 @@ function showRecord(s) {
   if (busy) return;
   $("start").disabled = s.recording;
   $("stop").disabled = !s.recording;
+  $("mic").textContent = "麥克風：" + (s.microphone ?? "不錄聲音");
   const t = s.record_seconds;
   $("record").textContent = s.recording
     ? "● 錄影中 " + Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0")
@@ -204,9 +207,21 @@ poll();
 """
 
 
+def local_ip():
+    """Return the IP address that other devices on the network can use."""
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))      # UDP: nothing is sent
+            return probe.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"      # No network
+
+
 class WebMonitor:
 
-    def __init__(self, host="127.0.0.1", port=5000, max_fps=20, quality=75):
+    def __init__(self, host="127.0.0.1", port=5000, max_fps=20, quality=75,
+                 microphone=None):
         self.host = host
         self.port = port
         self.interval = 1 / max_fps
@@ -222,7 +237,7 @@ class WebMonitor:
         self.overlay = True         # Draw boxes and text on the image
         self.running = False
         self.server = None
-        self.recorder = VideoRecorder(self._latest_record_frame)
+        self.recorder = VideoRecorder(self._latest_record_frame, microphone)
 
         # JPEG is shared by all viewers, so extra viewers cost little
         self.jpeg_lock = threading.Lock()
@@ -274,6 +289,14 @@ class WebMonitor:
             self.status = status
             self.cond.notify_all()
 
+    def address(self):
+        """Return "ip:port" of the web page, or "" when it is not running."""
+
+        if not self.running:
+            return ""
+        host = local_ip() if self.host == "0.0.0.0" else self.host
+        return f"{host}:{self.port}"
+
     def take_command(self):
         """Return the newest web command once, or None.
 
@@ -291,7 +314,7 @@ class WebMonitor:
             self.running = False
             self.cond.notify_all()
 
-        self.recorder.stop()        # Finish the MP4 before the program exits
+        self.recorder.close()       # Finish the MP4 before the program exits
         self.server.shutdown()
         self.server.server_close()
 

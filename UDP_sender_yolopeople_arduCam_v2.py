@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
+from audio_recorder import choose_microphone
 from web_monitor import WebMonitor
 
 try:
@@ -48,6 +49,8 @@ else:
 # No new image for this long means the camera stalled, so it is reopened
 STALL_SECONDS = 0.5
 SHOW_FPS = 25               # Window refresh rate; tracking is not limited by it
+
+TEXT_COLOR = (0, 100, 0)    # Dark green (B, G, R), for all text on the image
 
 # Mirror the image left-right (display, selection and detection)
 MIRROR_IMAGE = False
@@ -490,9 +493,9 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
         x1, y1, x2, y2 = (box[:4] * scale).astype(int).tolist()
         return (x1, y1), (x2, y2)
 
-    def text(message, row, color):
+    def text(message, row):
         cv2.putText(frame, message, (px(10), px(30 * row)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, color, px(2))
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, TEXT_COLOR, px(2))
 
     cv2.drawMarker(frame, center, (255, 255, 0), cv2.MARKER_CROSS,
                    px(30), px(2))
@@ -506,18 +509,17 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms):
         cv2.rectangle(frame, *corners(tracker.box), (0, 0, 255), px(2))
         cv2.circle(frame, target, px(6), (0, 255, 0), -1)
         cv2.line(frame, center, target, (255, 0, 255), px(2))
-        text("HOLD" if tracker.missed else "PERSON LOCKED", 1, (0, 255, 0))
-        text(f"dx={dx:.1f}, dy={dy:.1f}  Conf={tracker.conf:.2f}",
-             2, (0, 255, 0))
+        text("HOLD" if tracker.missed else "PERSON LOCKED", 1)
+        text(f"dx={dx:.1f}, dy={dy:.1f}  Conf={tracker.conf:.2f}", 2)
     elif tracker.locked:
-        text("PERSON LOST", 1, (0, 0, 255))
+        text("PERSON LOST", 1)
     elif tracker.auto:
-        text("SEARCHING FOR A PERSON", 1, (0, 255, 255))
+        text("SEARCHING FOR A PERSON", 1)
     else:
-        text("UNLOCKED - CLICK A PERSON", 1, (0, 255, 255))
+        text("UNLOCKED - CLICK A PERSON", 1)
 
     text(f"FPS: {fps:.1f}  Process: {process_ms:.1f} ms  "
-         f"People: {len(people)}", 3, (0, 255, 255))
+         f"People: {len(people)}", 3)
 
 
 # =========================================================
@@ -552,6 +554,9 @@ def apply_web_command(command, tracker, people, now):
 def main():
     global click
 
+    # Recording is started on the web page, so it is needed for sound too
+    microphone = choose_microphone() if WEB_ENABLED else None
+
     # Load the model first, so the camera is not left waiting
     detector = create_detector()
 
@@ -566,7 +571,7 @@ def main():
     reader = CameraReader(cap)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tracker = PersonTracker()
-    monitor = WebMonitor(WEB_HOST, WEB_PORT)
+    monitor = WebMonitor(WEB_HOST, WEB_PORT, microphone=microphone)
 
     if WEB_ENABLED:
         monitor.start()
@@ -584,6 +589,8 @@ def main():
     web_message = ""
     web_message_until = 0.0
     next_show = 0.0
+    address = ""
+    next_address = 0.0
 
     try:
         while True:
@@ -692,6 +699,16 @@ def main():
             if now < next_show:
                 continue
             next_show = now + 1 / SHOW_FPS
+
+            if monitor.overlay:
+                if now >= next_address:     # The IP changes with the network
+                    address = monitor.address()
+                    next_address = now + 5
+                # On a copy: the web page and the recording use this image too
+                frame = frame.copy()
+                cv2.putText(frame, address, (10, 120),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, TEXT_COLOR, 2)
+
             cv2.imshow("Video", frame)
             key = cv2.waitKey(1) & 0xFF
 
