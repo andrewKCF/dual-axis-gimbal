@@ -33,7 +33,8 @@ PAN_ADDR = 2
 # Must match the HSV sender
 UDP_IP = "127.0.0.1"
 UDP_PORT = 15005
-COMMAND_PORT = 15007        # Key commands to the YOLO programs
+COMMAND_PORT = 15007        # Key commands and mode reports to the YOLO programs
+MODE_REPORT_PERIOD = 0.25   # Resend the mode this often (s)
 UDP_TIMEOUT = 0.15          # No packet for this long = target lost (s)
 
 LOOP_PERIOD = 0.005         # Main loop period (s)
@@ -536,6 +537,34 @@ def toggle_overlay():
         print(f"偵測資訊切換傳送失敗：{e}")
 
 
+class ModeReporter:
+    """Tell the YOLO program whether AUTO tracking is on (the "A" mark)."""
+
+    def __init__(self):
+        # Separate socket, see toggle_overlay()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.auto = None
+        self.next_time = 0.0
+
+    def report(self, auto):
+        """Send at once on a change, otherwise every MODE_REPORT_PERIOD."""
+
+        now = time.monotonic()
+        if auto == self.auto and now < self.next_time:
+            return
+        self.auto = auto
+        self.next_time = now + MODE_REPORT_PERIOD
+        try:
+            self.sock.sendto(b"PID,AUTO" if auto else b"PID,MANUAL",
+                             (UDP_IP, COMMAND_PORT))
+        except OSError:
+            pass                    # No YOLO program running
+
+    def close(self):
+        self.report(False)          # The mark must not stay on after exit
+        self.sock.close()
+
+
 def print_help():
     print("\n========== ZDT 雙軸 RPM 追蹤 ==========")
     print("A      ：自動 PID 追蹤")
@@ -553,7 +582,7 @@ def print_help():
     print("==================================\n")
 
 
-def control_loop(gimbal, receiver):
+def control_loop(gimbal, receiver, reporter):
     """Return True when the user asked to park tilt before exiting."""
 
     previous_home = False
@@ -639,6 +668,7 @@ def control_loop(gimbal, receiver):
             print(f"{target} | Pan={gimbal.pan.rpm} RPM | "
                   f"Tilt={gimbal.tilt.rpm} RPM ({gimbal.tilt_deg:.1f} deg)")
 
+        reporter.report(gimbal.mode == "AUTO")
         time.sleep(max(0.0, LOOP_PERIOD - (time.monotonic() - start)))
 
     return False
@@ -661,6 +691,7 @@ def main():
 
     motor = None
     gimbal = None
+    reporter = ModeReporter()
 
     try:
         motor = QuietZDTMotor(com_port, timeout=0.1)
@@ -674,7 +705,8 @@ def main():
             return
 
         print_help()
-        if control_loop(gimbal, receiver):
+        if control_loop(gimbal, receiver, reporter):
+            reporter.report(False)      # Parking is not tracking
             gimbal.park()
 
     except KeyboardInterrupt:
@@ -688,6 +720,7 @@ def main():
         if motor is not None:
             motor.close()
         receiver.close()
+        reporter.close()
 
         # Discard typed control keys, so they do not appear at the prompt
         while msvcrt.kbhit():

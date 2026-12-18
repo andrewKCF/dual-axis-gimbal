@@ -20,7 +20,7 @@ GESTURE_MODEL = Path(__file__).resolve().parent / "gesture_recognizer.task"
 
 # Keep the gesture this long to trigger (s)
 START_SECONDS = 2.0             # Open palm: start recording
-STOP_SECONDS = 4.0              # Open palm while recording: stop
+STOP_SECONDS = 3.0              # Open palm while recording: stop
 PID_SECONDS = 2.0               # One finger: automatic PID tracking on/off
 
 GAP_SECONDS = 0.5               # A shorter dropout does not restart the timer

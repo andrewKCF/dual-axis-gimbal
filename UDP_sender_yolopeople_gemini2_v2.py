@@ -60,7 +60,8 @@ UDP_IP = "127.0.0.1"
 UDP_PORT = 15005
 PLOT_IP = "127.0.0.1"
 PLOT_PORT = 15006
-COMMAND_PORT = 15007        # Key commands from the PID program
+COMMAND_PORT = 15007        # Key commands and the mode of the PID program
+PID_REPORT_SECONDS = 1.0    # No mode report for this long = not tracking
 
 # Web page monitor. "127.0.0.1" = this PC only, "0.0.0.0" = whole network
 WEB_ENABLED = True
@@ -177,31 +178,52 @@ def toggle_pid(sock):
 
 
 def open_command_socket():
-    """Listen for key commands of the PID program; None when not possible."""
+    """Listen for messages of the PID program; None when not possible."""
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind(("127.0.0.1", COMMAND_PORT))
     except OSError as e:
         sock.close()
-        print(f"UDP {COMMAND_PORT} 無法使用，I 鍵沒有作用：{e}")
+        print(f"UDP {COMMAND_PORT} 無法使用，I 鍵與 A 標示沒有作用：{e}")
         return None
     sock.setblocking(False)
     return sock
 
 
-def overlay_toggled(sock):
-    """Return True when the I key was pressed since the last call."""
+class PidLink:
+    """Messages of the PID program: the I key and whether AUTO is on."""
 
-    toggled = False
-    while sock is not None:
-        try:
-            data, _ = sock.recvfrom(64)
-        except OSError:             # Nothing more to read
-            break
-        if data == b"OVERLAY,TOGGLE":
-            toggled = not toggled
-    return toggled
+    def __init__(self):
+        self.sock = open_command_socket()
+        self.auto_until = 0.0       # AUTO is shown until this time
+
+    @property
+    def auto(self):
+        """True while the PID program reports automatic tracking."""
+        return time.monotonic() < self.auto_until
+
+    def poll(self):
+        """Read all messages; return True when the I key was pressed."""
+
+        toggled = False
+        while self.sock is not None:
+            try:
+                data, _ = self.sock.recvfrom(64)
+            except OSError:         # Nothing more to read
+                break
+            if data == b"OVERLAY,TOGGLE":
+                toggled = not toggled
+            elif data == b"PID,AUTO":
+                # Times out if the PID program stops without saying so
+                self.auto_until = time.monotonic() + PID_REPORT_SECONDS
+            elif data == b"PID,MANUAL":
+                self.auto_until = 0.0
+        return toggled
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
 
 
 # =========================================================
@@ -578,6 +600,22 @@ def draw_overlay(frame, people, tracker, detected, dx, dy, fps, process_ms,
         text(gesture_text, 5)
 
 
+def draw_status(frame, recording, auto):
+    """Red dot while recording, "A" while the PID tracks.
+
+    Only for the Video window: never recorded, not switched by the I key.
+    """
+
+    width = frame.shape[1]
+    red = (0, 0, 255)               # Same color for both marks
+
+    if recording:
+        cv2.circle(frame, (width - 30, 30), 12, red, -1)
+    if auto:
+        cv2.putText(frame, "A", (width - 80, 42),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, red, 3)
+
+
 # =========================================================
 # 網頁操作
 # =========================================================
@@ -626,7 +664,7 @@ def main():
 
     reader = CameraReader(cap)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    command_sock = open_command_socket()
+    pid_link = PidLink()
     tracker = PersonTracker()
     monitor = WebMonitor(WEB_HOST, WEB_PORT, microphone=microphone)
 
@@ -744,7 +782,7 @@ def main():
                                image.shape[1] / FRAME_WIDTH)
 
             # Switched by the I key of the PID program or by the web page
-            if overlay_toggled(command_sock):
+            if pid_link.poll():
                 monitor.overlay = not monitor.overlay
                 print("偵測資訊：" + ("顯示" if monitor.overlay else "隱藏"))
 
@@ -772,14 +810,15 @@ def main():
                 continue
             next_show = now + 1 / SHOW_FPS
 
+            # On a copy: the web page and the recording use this image too
+            frame = frame.copy()
             if monitor.overlay:
                 if now >= next_address:     # The IP changes with the network
                     address = monitor.address()
                     next_address = now + 5
-                # On a copy: the web page and the recording use this image too
-                frame = frame.copy()
                 cv2.putText(frame, address, (10, 120),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, TEXT_COLOR, 2)
+            draw_status(frame, monitor.recorder.recording, pid_link.auto)
 
             cv2.imshow("Video", frame)
             key = cv2.waitKey(1) & 0xFF
@@ -799,8 +838,7 @@ def main():
         # The motors must not start by themselves when this program restarts
         send_mode(sock, "MANUAL")
         sock.close()
-        if command_sock is not None:
-            command_sock.close()
+        pid_link.close()
         if gesture is not None:
             gesture.stop()
         monitor.stop()
