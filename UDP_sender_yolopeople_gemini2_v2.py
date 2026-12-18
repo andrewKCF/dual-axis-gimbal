@@ -86,6 +86,7 @@ TRACK_CONF = 0.25           # Lower limit once locked (hysteresis)
 
 AUTO_SELECT = True          # Lock the largest person when nobody is selected
 LOCK_STARTS_PID = True      # Locking by click or web page starts the motors
+HOME_AFTER_RECORDING = True # Recording stopped: end tracking, go home
 # Aim point height in the person box, the point the PID keeps centered:
 # 0.0 = top of the head, 0.3 = chest, 0.5 = middle, 1.0 = feet
 AIM_Y = 0.4
@@ -165,6 +166,16 @@ def send_mode(sock, mode):
         print(f"通知 PID 切換模式：{mode}")
     except OSError as e:
         print(f"PID 模式切換傳送失敗：{e}")
+
+
+def send_home(sock):
+    """Ask the PID program to stop tracking and move pan and tilt home."""
+
+    try:
+        sock.sendto(b"MODE,HOME", (UDP_IP, UDP_PORT))
+        print("錄影已停止：解除自動追蹤，Pan、Tilt 回到 Home")
+    except OSError as e:
+        print(f"PID 回到 Home 傳送失敗：{e}")
 
 
 def toggle_pid(sock):
@@ -689,6 +700,7 @@ def main():
     next_show = 0.0
     address = ""
     next_address = 0.0
+    was_recording = False
 
     try:
         while True:
@@ -742,6 +754,14 @@ def main():
                     send_mode(sock, "MANUAL")
             elif now > web_message_until:
                 web_message = ""
+
+            # Any stop: gesture, web page, time limit or full disk.
+            # A start that failed has no start time and does not count.
+            recording = monitor.recorder.recording
+            if (was_recording and not recording and HOME_AFTER_RECORDING
+                    and monitor.recorder.started is not None):
+                send_home(sock)
+            was_recording = recording
 
             detected = tracker.update(people, now)
             dx = dy = 0.0

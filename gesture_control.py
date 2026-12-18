@@ -1,8 +1,9 @@
 """
-手勢控制（MediaPipe）：手掌全開開始/停止錄影，手勢「1」切換自動 PID 追蹤。
+手勢控制（MediaPipe）：手掌全開開始錄影，比讚停止錄影，手勢「1」切換自動 PID 追蹤。
 只看已鎖定的人，在背景執行緒以 CPU 辨識，不影響追蹤。
 """
 
+import math
 import threading
 import time
 import winsound
@@ -20,7 +21,7 @@ GESTURE_MODEL = Path(__file__).resolve().parent / "gesture_recognizer.task"
 
 # Keep the gesture this long to trigger (s)
 START_SECONDS = 2.0             # Open palm: start recording
-STOP_SECONDS = 3.0              # Open palm while recording: stop
+STOP_SECONDS = 3.0              # Thumb up while recording: stop
 PID_SECONDS = 2.0               # One finger: automatic PID tracking on/off
 
 GAP_SECONDS = 0.5               # A shorter dropout does not restart the timer
@@ -36,6 +37,7 @@ SHORT_BEEP_MS = 250             # Three: recording stopped, two: PID switched
 
 # Names used by the MediaPipe model
 PALM = "Open_Palm"
+THUMB = "Thumb_Up"
 ONE = "Pointing_Up"
 
 
@@ -93,7 +95,7 @@ class GestureControl:
         self.toggle_pid = toggle_pid
         self.text = ""              # Shown on the image
         self.active = False         # A gesture is seen: draw the red border
-        self.timers = {PALM: HoldTimer(), ONE: HoldTimer()}
+        self.timers = {PALM: HoldTimer(), THUMB: HoldTimer(), ONE: HoldTimer()}
         self.was_recording = False
 
         options = mp.tasks.vision.GestureRecognizerOptions(
@@ -175,21 +177,28 @@ class GestureControl:
         if recording != self.was_recording:
             # Changed on the web page: a hand that is up now must not undo it
             self.was_recording = recording
-            self.timers[PALM].require_release(time.monotonic())
+            for gesture in (PALM, THUMB):
+                self.timers[gesture].require_release(time.monotonic())
 
-        steps = {
-            PALM: (STOP_SECONDS if recording else START_SECONDS,
-                   "PALM: STOP REC" if recording else "PALM: START REC"),
-            ONE: (PID_SECONDS, "ONE: AUTO PID ON/OFF"),
-        }
+        # Palm only starts and thumb up only stops a recording
+        steps = {ONE: (PID_SECONDS, "ONE: AUTO PID ON/OFF")}
+        if recording:
+            steps[THUMB] = (STOP_SECONDS, "THUMB UP: STOP REC")
+        else:
+            steps[PALM] = (START_SECONDS, "PALM: START REC")
         seen = set() if image is None else self._find_gestures(image, limit)
         now = time.monotonic()
         fired = None
         text = ""
         active = False
 
-        for gesture, (seconds, label) in steps.items():
-            timer = self.timers[gesture]
+        for gesture, timer in self.timers.items():
+            if gesture not in steps:
+                # Followed but never fires, so a hand already up when the
+                # recording state changes must be released first
+                timer.update(gesture in seen, now, math.inf)
+                continue
+            seconds, label = steps[gesture]
             if timer.update(gesture in seen, now, seconds):
                 fired = fired or gesture
             # Off once triggered: no detection runs during the beep
@@ -209,7 +218,7 @@ class GestureControl:
             print("手勢：切換自動 PID 追蹤")
             self.toggle_pid()
             beep(SHORT_BEEP_MS, 2)
-        elif not recording:
+        elif fired == PALM:
             # Beep first, so the beep is not in the recording
             self.text = "RECORDING STARTS AFTER THE BEEP"
             print("手勢：開始錄影")
@@ -240,13 +249,18 @@ class GestureControl:
 
         found = set()
         for gestures, hand in zip(result.gestures, result.hand_landmarks):
+            if not gestures:
+                continue
+            name = gestures[0].category_name
             wrist, knuckle = hand[0], hand[9]
-            if (gestures and gestures[0].score >= MIN_SCORE
+            # Fingers point up; for thumb up the thumb tip must be above
+            tip = hand[4] if name == THUMB else knuckle
+            if (gestures[0].score >= MIN_SCORE
                     # The hand must point up and be in the upper part of the
                     # person, so a hanging arm does not count
-                    and knuckle.y < wrist.y
+                    and tip.y < wrist.y
                     and knuckle.y * height < limit):
-                found.add(gestures[0].category_name)
+                found.add(name)
         return found
 
 
@@ -271,7 +285,7 @@ def create_gesture_control(recorder, toggle_pid):
         print(f"手勢功能無法啟動：{e}")
         return None
     print(f"手勢：手掌全開 {START_SECONDS:.0f} 秒開始錄影，"
-          f"錄影中手掌全開 {STOP_SECONDS:.0f} 秒停止")
+          f"錄影中比讚 {STOP_SECONDS:.0f} 秒停止")
     print(f"手勢：食指比 1，{PID_SECONDS:.0f} 秒啟動/取消自動 PID 追蹤"
           "（每次要先放下手）")
     return control

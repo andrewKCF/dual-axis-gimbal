@@ -80,6 +80,12 @@ TILT_MAX_DEG = 45.0
 TILT_BRAKE = 0.8            # Max RPM per remaining degree, slows near a limit
 TILT_HOME_RPM = 20
 
+# Pan home = the pan angle at startup (pan does not move at startup)
+PAN_HOME_RPM = 30           # Top speed when pan turns back to home
+PAN_BRAKE = 0.5             # Max RPM per remaining degree, slows near home
+PAN_HOME_TIMEOUT = 30.0     # Give up turning back after this long (s)
+PAN_READ_PERIOD = 0.1       # Read the pan angle this often while moving (s)
+
 
 # =========================================================
 # 3. PID 參數
@@ -164,11 +170,12 @@ class QuietZDTMotor(ZDTDualMotor):
 class ErrorReceiver:
     """Receive 'status,dx,dy' packets and keep only the newest one.
 
-    'MODE,AUTO', 'MODE,MANUAL' and 'MODE,TOGGLE' packets request a mode change.
+    'MODE,AUTO', 'MODE,MANUAL', 'MODE,TOGGLE' and 'MODE,HOME' packets
+    request a mode change. HOME = the Home key: stop, tilt home, then MANUAL.
     """
 
     MODE_REQUESTS = {b"MODE,AUTO": "AUTO", b"MODE,MANUAL": "MANUAL",
-                     b"MODE,TOGGLE": "TOGGLE"}
+                     b"MODE,TOGGLE": "TOGGLE", b"MODE,HOME": "HOME"}
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -287,6 +294,12 @@ class Gimbal:
         self.tilt_target_rpm = 0.0  # Latest tilt PID output
         self.deg_per_step = None    # Measured during the first home move
 
+        self.pan_origin = 0.0       # Encoder angle at startup = pan home
+        self.pan_raw = 0.0          # Encoder angle relative to the origin
+        self.pan_sign = None        # Encoder sign for "right", learned on moves
+        self.pan_start = 0.0        # pan_raw when the current move started
+        self.next_pan_read = 0.0
+
         # sample_time=None: compute on every call, once per new image
         self.pid_pan = PID(
             KP_PAN, KI_PAN, KD_PAN, setpoint=0, sample_time=None,
@@ -298,6 +311,13 @@ class Gimbal:
     def enable(self):
         self.motor.motor_enable(TILT_ADDR)
         self.motor.motor_enable(PAN_ADDR)
+
+    def set_pan_home(self):
+        """Use the current pan angle as home; pan does not move."""
+
+        self.pan_origin = self.motor.read_position(PAN_ADDR)
+        self.pan_raw = self.pan_start = 0.0
+        print("Pan 目前位置設為 Home")
 
     def move_steps(self, direction, steps, cancel_keys, min_degrees):
         """Move tilt by a number of pulses and wait until it stands still.
@@ -371,6 +391,11 @@ class Gimbal:
         self.stop_all()
         time.sleep(0.3)             # Let the motor stand still first
 
+        print("Pan 回到 Home")
+        if not self.move_pan_home(("space", EXIT_KEY)):
+            print("已取消歸位，Pan、Tilt 停在目前位置")
+            return
+
         self.tilt_raw = self.motor.read_position(TILT_ADDR) - self.tilt_origin
         angle = self.tilt_deg
         back_dir = TILT_DOWN_DIR if HOME_DIR == TILT_UP_DIR else TILT_UP_DIR
@@ -388,7 +413,7 @@ class Gimbal:
                 print("已取消歸位，Tilt 停在目前位置")
                 return
 
-        print("Tilt 已回到啟動前的位置")
+        print("Pan 已回到 Home，Tilt 已回到啟動前的位置")
 
     # ---------- Tilt：速度模式 + 實際角度限位 ----------
 
@@ -445,6 +470,96 @@ class Gimbal:
 
         self.tilt.set_rpm(rpm, acceleration)
 
+    # ---------- Pan：速度模式 + 實際角度（回 Home 用） ----------
+
+    @property
+    def pan_deg(self):
+        """Pan angle in degrees from home, + = right."""
+        return self.pan_raw * (self.pan_sign or 1)
+
+    def update_pan_angle(self, force=False):
+        """Read the pan encoder and learn its direction while pan moves.
+
+        Without force it reads at most every PAN_READ_PERIOD, and only while
+        pan is moving: a pan that stands still keeps its angle.
+        """
+
+        now = time.monotonic()
+        if not force and (not self.pan.rpm or now < self.next_pan_read):
+            return
+        self.next_pan_read = now + PAN_READ_PERIOD
+
+        self.pan_raw = self.motor.read_position(PAN_ADDR) - self.pan_origin
+
+        if not self.pan.rpm:
+            return
+
+        # Positive when the encoder moves the same way as a "right" command
+        moved = (self.pan_raw - self.pan_start) * (
+            1 if self.pan.rpm > 0 else -1)
+
+        if self.pan_sign is None:
+            if abs(moved) >= 2.0:
+                self.pan_sign = 1 if moved > 0 else -1
+        elif moved * self.pan_sign > 0:
+            self.pan_start = self.pan_raw       # Keep the farthest progress
+        elif moved * self.pan_sign < -5.0:
+            raise DirectionError("Pan 實際轉向與命令相反")
+
+    def drive_pan(self, rpm, acceleration):
+        """Signed RPM, + = right. Keeps the pan angle up to date."""
+
+        rpm = int(round(rpm))
+
+        if rpm == 0 and self.pan.rpm == 0:
+            return
+
+        # A new move starts here: remember the angle for the direction check.
+        # When reversing, stop first: the angle read while still turning
+        # would make the new move look like the wrong direction.
+        if rpm != 0 and (self.pan.rpm or 0) * rpm <= 0:
+            if self.pan.rpm != 0:
+                self.pan.stop()
+            self.update_pan_angle(force=True)
+            self.pan.set_rpm(rpm, acceleration)
+            self.pan_start = self.pan_raw
+            return
+
+        self.update_pan_angle()
+        self.pan.set_rpm(rpm, acceleration)
+
+    def pan_home_step(self):
+        """Turn pan toward home once; return True when it is there."""
+
+        self.update_pan_angle(force=True)
+        angle = self.pan_deg
+
+        if abs(angle) < 0.3:
+            self.drive_pan(0, PAN_AUTO_ACCELERATION)
+            return True
+
+        # An unknown direction is learned within a few degrees, then reversed
+        speed = max(1.0, min(PAN_HOME_RPM, abs(angle) * PAN_BRAKE))
+        self.drive_pan(-math.copysign(speed, angle), PAN_AUTO_ACCELERATION)
+        return False
+
+    def move_pan_home(self, cancel_keys):
+        """Turn pan back to home and wait; return False if cancelled."""
+
+        begin = time.monotonic()
+
+        while not self.pan_home_step():
+            if any(keyboard.is_pressed(key) for key in cancel_keys):
+                self.pan.stop()
+                return False
+            if time.monotonic() - begin > PAN_HOME_TIMEOUT:
+                self.pan.stop()
+                raise RuntimeError("Pan 沒有回到 Home，請檢查馬達與機構")
+            time.sleep(LOOP_PERIOD)
+
+        time.sleep(0.3)             # Let it stand still before tilt moves
+        return True
+
     # ---------- 模式 ----------
 
     def stop_all(self):
@@ -462,21 +577,27 @@ class Gimbal:
         if mode != self.mode:
             self.mode = mode
             print("\n模式：" + {"AUTO": "自動 PID 追蹤", "MANUAL": "手動",
-                              "HOME": "Tilt 回到 Home 位置"}[mode])
+                              "HOME": "Pan、Tilt 回到 Home 位置"}[mode])
             self.stop_all()
 
     def manual(self, right, left, up, down):
-        self.pan.set_rpm(PAN_VELOCITY * (int(right) - int(left)),
-                         PAN_ACCELERATION)
+        self.drive_pan(PAN_VELOCITY * (int(right) - int(left)),
+                       PAN_ACCELERATION)
         self.drive_tilt(TILT_MANUAL_RPM * (int(up) - int(down)),
                         TILT_MANUAL_ACCELERATION)
 
     def home(self):
+        """Move pan and tilt toward home; switch to MANUAL when both are."""
+
+        pan_done = self.pan_home_step()
+
         self.update_tilt_angle()
         angle = self.tilt_deg
 
         if abs(angle) < 0.3:
-            self.set_mode("MANUAL")
+            self.drive_tilt(0, TILT_AUTO_ACCELERATION)
+            if pan_done:
+                self.set_mode("MANUAL")
             return
 
         speed = max(1.0, min(TILT_HOME_RPM, abs(angle) * TILT_BRAKE))
@@ -495,8 +616,8 @@ class Gimbal:
             # simple_pid returns Kp * (setpoint - input), so pass -error_x:
             # target on the right (+dx) -> positive output -> pan right
             pan = self.pid_pan(-error_x)
-            self.pan.set_rpm(-pan if PAN_INVERT else pan,
-                             PAN_AUTO_ACCELERATION)
+            self.drive_pan(-pan if PAN_INVERT else pan,
+                           PAN_AUTO_ACCELERATION)
 
             # Target below center (+dy) -> negative output -> tilt down
             tilt = self.pid_tilt(error_y)
@@ -571,13 +692,14 @@ def print_help():
     print("M      ：手動控制")
     print("← →    ：Pan 連續轉動（手動）")
     print("↑ ↓    ：Tilt 連續轉動（手動，有限位）")
-    print("Home   ：Tilt 回到 Home 位置，並切回手動")
+    print("Home   ：Pan、Tilt 回到 Home 位置，並切回手動")
     print("Space  ：立即停止兩軸，並切回手動")
     print("I      ：顯示/隱藏偵測資訊與人物框（YOLO 版）")
-    print(f"Q      ：Tilt 回 Home、再走 -{HOME_STEPS} 步，然後結束程式")
+    print(f"Q      ：Pan、Tilt 回 Home，Tilt 再走 -{HOME_STEPS} 步，然後結束程式")
     print("Esc    ：立即停止並結束程式（不歸位）")
     print("YOLO 版鎖定人物時會自動切到 A，解除鎖定時切回 M")
     print("YOLO 版對鏡頭比 1（食指）也會切換 A / M")
+    print("YOLO 版停止錄影時會解除自動追蹤，Pan、Tilt 回到 Home")
     print("注意：按鍵為全域偵測，在其他視窗打字也會觸發")
     print("==================================\n")
 
@@ -665,7 +787,8 @@ def control_loop(gimbal, receiver, reporter):
             next_print = start + 0.5
             target = (f"dx={receiver.dx:6.1f} dy={receiver.dy:6.1f}"
                       if receiver.detected else "尚未偵測到目標")
-            print(f"{target} | Pan={gimbal.pan.rpm} RPM | "
+            print(f"{target} | Pan={gimbal.pan.rpm} RPM "
+                  f"({gimbal.pan_deg:.1f} deg) | "
                   f"Tilt={gimbal.tilt.rpm} RPM ({gimbal.tilt_deg:.1f} deg)")
 
         reporter.report(gimbal.mode == "AUTO")
@@ -698,6 +821,7 @@ def main():
         gimbal = Gimbal(motor)
         gimbal.enable()
         time.sleep(0.5)
+        gimbal.set_pan_home()
 
         print(f"馬達已啟用，Tilt 即將移動 {HOME_STEPS} 步（Space / Q 取消）")
         if not gimbal.move_to_home():
