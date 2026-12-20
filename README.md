@@ -112,14 +112,14 @@ python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://downl
 # 3. Install the other packages
 python -m pip install -r requirements.txt
 
-# 4. Download the YOLO model into this folder
+# 4. Only if yolo26n.pt is missing: download the YOLO model into this folder
 python -c "from ultralytics import YOLO; YOLO('yolo26n.pt')"
 
-# 5. Download the hand gesture model into this folder (8.4 MB)
+# 5. Only if gesture_recognizer.task is missing: download the gesture model (8.4 MB)
 Invoke-WebRequest "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/latest/gesture_recognizer.task" -OutFile gesture_recognizer.task
 ```
 
-第 4、5 步請在程式資料夾執行。沒有手勢模型時，程式仍可使用，只是手勢功能會停用。
+倉庫已附上 `yolo26n.pt` 與 `gesture_recognizer.task`，下載整個倉庫就有模型，第 4、5 步只在檔案遺失時執行（請在程式資料夾執行）。沒有手勢模型時，程式仍可使用，只是手勢功能會停用。
 
 如果 PowerShell 不允許執行 `Activate.ps1`，可改用命令提示字元執行 `activate.bat`。
 
@@ -370,7 +370,7 @@ YOLO 版另外會送出模式切換封包：
 | 顯示無法使用 CUDA | 用 `run.bat` 啟動環境；仍不行就重新安裝 CUDA 版 PyTorch |
 | 找不到攝影機 | 檢查 USB 連線與 `CAMERA_NAME`，並關閉其他使用相機的程式 |
 | 顯示「攝影機停止送出影像」 | 程式會自動重開相機，約需 3–6 秒。經常發生時，把相機直接接到電腦的 USB 3.0 孔（不經過 Hub）、換線，或把 `RECORD_HIGH_RES` 改成 `False` |
-| 找不到模型檔 | 執行安裝步驟 4，把 `yolo26n.pt` 放在程式資料夾 |
+| 找不到模型檔 | 確認 `yolo26n.pt` 在程式資料夾；遺失時執行安裝步驟 4 |
 | 錄影沒有聲音 | 重新啟動程式並選擇麥克風，確認測試音量高於 -60 dB，並在 Windows 隱私權設定允許傳統型應用程式存取麥克風 |
 | 比手勢沒有反應 | 確認人物已鎖定、手舉得夠高，並查看啟動時是否顯示「手勢功能停用」 |
 | 找不到 COM port | 檢查 USB 連線與 CH340 驅動程式，在選單按 `R` 重新搜尋 |
@@ -381,4 +381,11 @@ YOLO 版另外會送出模式切換封包：
 
 本專案的程式採用 [MIT License](LICENSE)。
 
-YOLO 版使用的 [Ultralytics](https://github.com/ultralytics/ultralytics) 套件與模型採用 AGPL-3.0 授權，不包含在本專案中，使用時請遵守其條款。
+本專案附帶的模型檔不屬於 MIT License，各自依原授權發布：
+
+| 檔案 | 來源 | 授權 |
+|---|---|---|
+| `yolo26n.pt` | [Ultralytics](https://github.com/ultralytics/ultralytics) | AGPL-3.0 |
+| `gesture_recognizer.task` | [Google MediaPipe](https://ai.google.dev/edge/mediapipe/solutions/vision/gesture_recognizer) | Apache-2.0 |
+
+YOLO 版使用的 Ultralytics 套件也採用 AGPL-3.0 授權，使用時請遵守其條款。

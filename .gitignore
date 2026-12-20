@@ -6,3 +6,6 @@ __pycache__/
 recordings/
 *.pt
 *.task
+# The two models used by the programs are kept in the repository
+!yolo26n.pt
+!gesture_recognizer.task
