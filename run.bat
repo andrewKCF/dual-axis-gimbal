@@ -29,6 +29,7 @@ echo   python UDP_sender_yolopeople_arduCam_v2.py    （網頁監看 http://127.0.0.1
 echo   python UDP_sender_yolopeople_gemini2_v2.py    （網頁監看 http://127.0.0.1:5000）
 echo   python UDP_sender_adpative_HSV_arduCam_v2.py
 echo   python UDP_sender_adpative_HSV_gemini2_v2.py
+echo   python pingpong_detect_gemini2.py              （乒乓球辨識，只顯示，馬達不動）
 echo 馬達控制，請另開一個視窗執行：
 echo   python UDP_PID_ZDT_TILT_RPM.py
 echo.

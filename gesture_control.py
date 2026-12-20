@@ -90,9 +90,11 @@ def beep(milliseconds, count=1):
 
 class GestureControl:
 
-    def __init__(self, recorder, toggle_pid):
+    def __init__(self, recorder, toggle_pid, one_text, one_name):
         self.recorder = recorder
         self.toggle_pid = toggle_pid
+        self.one_text = one_text    # On the image
+        self.one_name = one_name    # In the terminal
         self.text = ""              # Shown on the image
         self.active = False         # A gesture is seen: draw the red border
         self.timers = {PALM: HoldTimer(), THUMB: HoldTimer(), ONE: HoldTimer()}
@@ -181,7 +183,7 @@ class GestureControl:
                 self.timers[gesture].require_release(time.monotonic())
 
         # Palm only starts and thumb up only stops a recording
-        steps = {ONE: (PID_SECONDS, "ONE: AUTO PID ON/OFF")}
+        steps = {ONE: (PID_SECONDS, f"ONE: {self.one_text}")}
         if recording:
             steps[THUMB] = (STOP_SECONDS, "THUMB UP: STOP REC")
         else:
@@ -215,7 +217,7 @@ class GestureControl:
         self.active = False
         self.text = ""
         if fired == ONE:
-            print("手勢：切換自動 PID 追蹤")
+            print(f"手勢：{self.one_name}")
             self.toggle_pid()
             beep(SHORT_BEEP_MS, 2)
         elif fired == PALM:
@@ -264,10 +266,13 @@ class GestureControl:
         return found
 
 
-def create_gesture_control(recorder, toggle_pid):
+def create_gesture_control(recorder, toggle_pid,
+                           one_text="AUTO PID ON/OFF",
+                           one_name="啟動/取消自動 PID 追蹤"):
     """Return a GestureControl, or None when it is not available.
 
-    toggle_pid: function that switches the automatic PID tracking on or off
+    toggle_pid: function for one finger, normally it switches the automatic
+    PID tracking on or off; one_text and one_name describe it
     """
 
     if not GESTURE_ENABLED:
@@ -280,12 +285,12 @@ def create_gesture_control(recorder, toggle_pid):
         return None
 
     try:
-        control = GestureControl(recorder, toggle_pid)
+        control = GestureControl(recorder, toggle_pid, one_text, one_name)
     except Exception as e:
         print(f"手勢功能無法啟動：{e}")
         return None
     print(f"手勢：手掌全開 {START_SECONDS:.0f} 秒開始錄影，"
           f"錄影中比讚 {STOP_SECONDS:.0f} 秒停止")
-    print(f"手勢：食指比 1，{PID_SECONDS:.0f} 秒啟動/取消自動 PID 追蹤"
+    print(f"手勢：食指比 1，{PID_SECONDS:.0f} 秒{one_name}"
           "（每次要先放下手）")
     return control

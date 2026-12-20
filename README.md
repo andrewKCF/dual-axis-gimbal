@@ -36,6 +36,7 @@ ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pa
 | `UDP_sender_yolopeople_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 是 |
 | `UDP_sender_adpative_HSV_arduCam_v2.py` | 用滑鼠選色，追蹤該顏色的目標，送出誤差 | Arducam B0495 | 否 |
 | `UDP_sender_adpative_HSV_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 否 |
+| `pingpong_detect_gemini2.py` | 乒乓球辨識與擊球計數（橘色球）：用 YOLO 或橘色色塊找球，再用顏色與軌跡預測追蹤；按 J 切換「對打」（球左右反向算一次，相機要固定在球桌側面）與「顛球」（球由下落變上升算一次）；可用手勢錄影。只顯示結果，不送 UDP，馬達不動。後面加影片檔名可改用影片測試 | Orbbec Gemini 2 | 是 |
 | `UDP_PID_ZDT_TILT_RPM.py` | 接收誤差，以速度模式（RPM）控制兩軸；含手動操作與 Tilt 限位 | - | 否 |
 
 ### 函式庫（不用直接執行）
@@ -278,6 +279,7 @@ HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選�
 - 比「1」時**馬達會立刻轉動**，不會等嗶聲結束。馬達程式沒開時也會嗶，但不會動作。
 - **手勢不能當作緊急停止**，需要確實停下時請按 `Space` 或關閉電源。
 - 錄影中比「1」，嗶聲會錄進影片。嗶聲從 Windows 預設的喇叭播放。
+- 乒乓球程式 `pingpong_detect_gemini2.py` 使用相同的手勢，但比「1」是**切換對打/顛球計數**，不會動到馬達；手勢只看畫面中最大的人，不必先鎖定。播放影片檔時沒有手勢與錄影。
 
 ## 安全注意事項
 
