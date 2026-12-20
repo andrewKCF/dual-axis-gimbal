@@ -24,12 +24,13 @@ if errorlevel 1 (
 
 echo.
 echo ========== 可執行的程式 ==========
-echo 影像程式一次只開一個：
+echo 乒乓球辨識與擊球計數（只顯示，馬達不動）：
+echo   python pingpong_detect_gemini2.py
+echo   python pingpong_detect_gemini2.py 影片檔.mp4
+echo.
+echo 人物追蹤，影像程式一次只開一個：
 echo   python UDP_sender_yolopeople_arduCam_v2.py    （網頁監看 http://127.0.0.1:5000）
 echo   python UDP_sender_yolopeople_gemini2_v2.py    （網頁監看 http://127.0.0.1:5000）
-echo   python UDP_sender_adpative_HSV_arduCam_v2.py
-echo   python UDP_sender_adpative_HSV_gemini2_v2.py
-echo   python pingpong_detect_gemini2.py              （乒乓球辨識，只顯示，馬達不動）
 echo 馬達控制，請另開一個視窗執行：
 echo   python UDP_PID_ZDT_TILT_RPM.py
 echo.

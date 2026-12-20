@@ -1,10 +1,120 @@
-# Dual-Axis Gimbal 雙軸追蹤雲台
+# Dual-Axis Gimbal 雙軸追蹤雲台：乒乓球版
 
-讓雙軸步進馬達雲台自動追蹤目標。影像端可選擇 **YOLO 人物偵測**或 **HSV 顏色偵測**，再用 PID 控制兩顆 ZDT 閉環步進馬達；YOLO 版另有網頁監看、鎖定目標、手勢控制與錄影（含聲音）功能。
+這個分支（`pingpong`）的重點是 **`pingpong_detect_gemini2.py`**：用 Orbbec Gemini 2 辨識橘色乒乓球，計算**對打**與**顛球**的擊球數，並可用手勢錄影。這支程式目前**只顯示結果，不送 UDP，馬達不會動**。
+
+原本的 YOLO 人物追蹤雲台仍保留在這個分支，說明見後半部的〈人物追蹤雲台〉。只要人物追蹤的穩定版，請使用 `FullHD_voice` 分支或標籤 `v2.0`。
 
 ![雲台結構說明](雲台_標註.png)
 
-**示範影片**（HSV 顏色追蹤）：[2026-12-12 15-33-47_剪輯.mp4](<2026-12-12 15-33-47_剪輯.mp4>)
+## 乒乓球辨識與擊球計數
+
+### 辨識方法
+
+| 步驟 | 方法 | 說明 |
+|---|---|---|
+| 找球 | YOLO（`sports ball` 或 `orange`）且顏色符合，或 300 px 以上的橘色色塊 | 室內、手拿球時 YOLO 常認不出來，主要靠橘色色塊 |
+| 逐格追蹤 | HSV 顏色 + 軌跡預測 | 依上一格的速度預測位置，只在附近找橘色，每格約 1 ms |
+| 複查 | 色塊夠大、有在移動，或 YOLO 確認是球 | 避免一直追背景中的橘色物品 |
+| 追丟 | 連續 5 格以上找不到 | 回到「找球」 |
+
+只適合**橘色球**。白球顏色太淡，無法用顏色追蹤。
+
+### 執行
+
+第一次使用請先照後半部的〈安裝〉建立環境並下載模型。之後在程式資料夾先啟動環境（PowerShell 要加 `.\`）：
+
+```powershell
+.\run.bat
+```
+
+用 Gemini 2 相機（啟動時會先選錄影用的麥克風，直接按 Enter 就是不錄聲音）：
+
+```bat
+python pingpong_detect_gemini2.py
+```
+
+用影片檔測試（沒有手勢與錄影）：
+
+```bat
+python pingpong_detect_gemini2.py 影片檔.mp4
+```
+
+### 按鍵
+
+| 按鍵 | 功能 |
+|---|---|
+| 滑鼠左鍵點球 | 重新測量球色（換場地或燈光時用，終端機會印出新的 `HSV_LOW` / `HSV_HIGH`） |
+| `C` | 恢復預設球色 |
+| `J` | 切換對打 / 顛球計數，次數從 0 開始 |
+| `Z` | 擊球數歸零 |
+| `R` | 重新找球 |
+| `M` | 顯示 / 隱藏顏色遮罩，可看哪些地方被當成球色 |
+| 空白鍵 | 暫停 |
+| `Q` | 離開，終端機會印出擊球統計 |
+
+### 畫面
+
+- **紅圈**：球；**黃線**：軌跡；**綠圈**：剛發生的擊球位置
+- 左上角：狀態（`TRACKING` / `LOST` / `SEARCHING`）、球的 `dx`、`dy`、大小、速度與 FPS
+- 左下角：**HITS** 總次數；對打模式另有左右各幾次，**Now** 是這一回合的次數，**Best** 是最佳紀錄
+- **紫色框 `GESTURE`**：目前負責手勢的人。只顯示在視窗，不會錄進影片
+- 右上角**紅點**：錄影中，不會錄進影片
+
+### 擊球計數
+
+| 模式 | 算一次的條件 | 拍攝方式 |
+|---|---|---|
+| 對打（`RALLY`） | 球左右反向一次。落在桌面只會上下反彈，不會算 | 相機固定在球桌側面 |
+| 顛球（`JUGGLE`） | 球由下落變成上升一次。反彈點比上一次低 300 px 以上當作掉到地板，不算 | 相機固定，拍到整個人與球 |
+
+- 超過 2 秒沒有擊球，或顛球時球掉到地上，這一回合就結束。
+- 對打模式預設不算發球，要算時把 `COUNT_SERVE` 改成 `True`，每回合會加 1。
+- **雲台轉動時計數會不準**，因為畫面跟著移動。
+
+### 手勢（只有用相機時）
+
+| 手勢 | 保持時間 | 動作 | 聲音 |
+|---|---|---|---|
+| 手掌全開（沒在錄影） | 2 秒 | 開始錄影 | 長嗶 3 秒，嗶完才開始錄 |
+| 比讚（錄影中） | 3 秒 | 停止錄影 | 嗶、嗶、嗶 |
+| 比「1」（食指朝上） | 2 秒 | 切換對打 / 顛球計數 | 嗶、嗶 |
+
+- 只看**一個人**：一開始選畫面中人物框最大的人，之後一直跟著他，直到他離開畫面（人物框和上一次重疊不到 30%），才改選當時最大的人。
+- 手要舉到上半身、指尖朝上。偵測到手勢時，影像外緣會出現紅色外框並顯示秒數。
+- 錄影是 1920x1080、30 FPS，存在 `recordings` 資料夾。**球的紅圈、軌跡、擊球數與文字會錄進影片**，紫色框與紅點不會。
+
+### 測試結果
+
+| 測試 | 結果 |
+|---|---|
+| 球場對打影片（4K、5 分鐘） | 追蹤命中約 99%，擊球 392 次，左右各 196 次並完全交替 |
+| Gemini 2 室內顛球錄影 | 有球的畫面約 97% 追得到，顛球 10 次，與逐格核對相同 |
+| 速度（RTX 3050 Laptop） | 追到球時約 26–30 FPS，找球時約 15–20 FPS |
+
+還沒在真實球桌旁用 Gemini 2 即時測試對打。
+
+### 參數
+
+| 參數 | 預設值 | 說明 |
+|---|---|---|
+| `HSV_LOW` / `HSV_HIGH` | `(5, 120, 150)` / `(16, 255, 255)` | 球色範圍。S 降到 110 以下會把皮膚當成球 |
+| `EXPOSURE` | `None` | 曝光，`-9` 約 1/512 秒，可減少拖影但畫面變暗 |
+| `SURE_AREA` | 300 | 橘色色塊超過這個面積（px）就直接當成球。背景有大塊橘色時調高 |
+| `START_MODE` | `"RALLY"` | 啟動時的計數模式，顛球為 `"JUGGLE"` |
+| `HIT_TRAVEL` / `HIT_MIN_SPEED` | 80 / 400 | 反向後至少要走的距離（px）與速度（px/s）。相機離得很遠或很近時調整 |
+| `RALLY_TIMEOUT` | 2.0 | 幾秒沒擊球就結束回合 |
+| `COUNT_SERVE` | `False` | 對打模式是否把每回合的發球算進去 |
+| `DROP_DISTANCE` | 300 | 顛球時判定掉到地板的距離（px）。站得離相機較遠時調小 |
+| `PRINT_STATUS` | `False` | `True` 時終端機每秒印出 FPS 與狀態 |
+
+### 下一步
+
+- 雲台追球：把 `dx`、`dy` 用 UDP 送給 `UDP_PID_ZDT_TILT_RPM.py`。球每 0.75 秒左右就反向，重點在降低延遲，且追球時不能同時計數。
+- 追白球或背景很多橘色時，需要用自己的影片訓練乒乓球專用的 YOLO 模型。
+
+---
+
+# 人物追蹤雲台
 
 ## 系統架構
 
@@ -12,8 +122,6 @@
 ┌─ 影像端（擇一執行）──────────────────────────┐
 │ UDP_sender_yolopeople_arduCam_v2.py    人物  │──► 網頁監看、鎖定、錄影
 │ UDP_sender_yolopeople_gemini2_v2.py    人物  │    http://127.0.0.1:5000
-│ UDP_sender_adpative_HSV_arduCam_v2.py  顏色  │    （僅 YOLO 版）
-│ UDP_sender_adpative_HSV_gemini2_v2.py  顏色  │
 └──────────────────────────────────────────────┘
         │ UDP 127.0.0.1:15005   "status,dx,dy"、"MODE,AUTO / MANUAL / TOGGLE"
         ▼    （I 鍵與目前模式由 UDP 15007 反向通知 YOLO 版）
@@ -34,9 +142,7 @@ ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pa
 | `run.bat` | 啟動 `yolo_cuda128` 環境、檢測函式庫、列出執行指令 | - | - |
 | `UDP_sender_yolopeople_arduCam_v2.py` | 用 YOLO26n 偵測並鎖定一個人，送出誤差；以低解析度追蹤、高解析度錄影，提供網頁監看 | Arducam B0495 | 是 |
 | `UDP_sender_yolopeople_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 是 |
-| `UDP_sender_adpative_HSV_arduCam_v2.py` | 用滑鼠選色，追蹤該顏色的目標，送出誤差 | Arducam B0495 | 否 |
-| `UDP_sender_adpative_HSV_gemini2_v2.py` | 功能同上，只有相機設定不同 | Orbbec Gemini 2 | 否 |
-| `pingpong_detect_gemini2.py` | 乒乓球辨識與擊球計數（橘色球）：用 YOLO 或橘色色塊找球，再用顏色與軌跡預測追蹤；按 J 切換「對打」（球左右反向算一次，相機要固定在球桌側面）與「顛球」（球由下落變上升算一次）；可用手勢錄影。只顯示結果，不送 UDP，馬達不動。後面加影片檔名可改用影片測試 | Orbbec Gemini 2 | 是 |
+| `pingpong_detect_gemini2.py` | 乒乓球辨識與擊球計數（見前半部），不送 UDP | Orbbec Gemini 2 | 是 |
 | `UDP_PID_ZDT_TILT_RPM.py` | 接收誤差，以速度模式（RPM）控制兩軸；含手動操作與 Tilt 限位 | - | 否 |
 
 ### 函式庫（不用直接執行）
@@ -47,17 +153,17 @@ ZDT 閉環步進馬達 x2            位址 1 = Tilt（上下），位址 2 = Pa
 | `web_monitor.py` | Flask 網頁：即時影像、追蹤狀態、鎖定、錄影與偵測資訊按鈕 |
 | `video_recorder.py` | 背景錄影，存成 30 FPS 的 MP4 |
 | `audio_recorder.py` | 麥克風選單、背景錄音，並把聲音合併進 MP4；單獨執行可測試麥克風 |
-| `gesture_control.py` | 手勢辨識（MediaPipe）：開始/停止錄影、切換自動追蹤 |
+| `gesture_control.py` | 手勢辨識（MediaPipe）：開始/停止錄影；比「1」的動作由各程式指定 |
 
 ### 影像程式比較
 
-| 項目 | YOLO + Arducam | YOLO + Gemini 2 | HSV + Arducam | HSV + Gemini 2 |
-|---|---|---|---|---|
-| 相機解析度（YUY2） | 1920x1200 | 1920x1080 | 960x600 | 640x480 |
-| 追蹤解析度 | 960x600 | 960x540 | 960x600 | 640x480 |
-| 相機 FPS | 50 | 60 | 80 | 60 |
-| 追蹤中實測 FPS | 約 43–46 | 約 42–49 | 約 66–73 | 約 57–60 |
-| 目標選擇 | 自動鎖定最大的人，或滑鼠點選 | 同左 | 滑鼠拖曳選色 | 滑鼠拖曳選色 |
+| 項目 | YOLO + Arducam | YOLO + Gemini 2 |
+|---|---|---|
+| 相機解析度 | 1920x1200 | 1920x1080 |
+| 追蹤解析度 | 960x600 | 960x540 |
+| 相機 FPS | 50 | 60 |
+| 追蹤中實測 FPS | 約 43–46 | 約 42–49 |
+| 目標選擇 | 自動鎖定最大的人，或滑鼠點選 | 同左 |
 
 YOLO 的速度是在 RTX 3050 Laptop GPU 上測得。
 
@@ -87,7 +193,7 @@ YOLO 的速度是在 RTX 3050 Laptop GPU 上測得。
 - ZDT 閉環步進馬達 x2，Emm V5 協定，位址分別設為 1 和 2
 - USB 轉 TTL 模組（例如 CH340）
 - 符合馬達規格的電源
-- NVIDIA 顯示卡（只有 YOLO 版需要）
+- NVIDIA 顯示卡（YOLO 與乒乓球程式需要）
 
 ### 軟體
 
@@ -113,22 +219,16 @@ python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://downl
 # 3. Install the other packages
 python -m pip install -r requirements.txt
 
-# 4. Download the YOLO model into this folder
+# 4. Only if yolo26n.pt is missing: download the YOLO model into this folder
 python -c "from ultralytics import YOLO; YOLO('yolo26n.pt')"
 
-# 5. Download the hand gesture model into this folder (8.4 MB)
+# 5. Only if gesture_recognizer.task is missing: download the gesture model (8.4 MB)
 Invoke-WebRequest "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/latest/gesture_recognizer.task" -OutFile gesture_recognizer.task
 ```
 
-第 4、5 步請在程式資料夾執行。沒有手勢模型時，程式仍可使用，只是手勢功能會停用。
+倉庫已附上 `yolo26n.pt` 與 `gesture_recognizer.task`，下載整個倉庫就有模型，第 4、5 步只在檔案遺失時執行（請在程式資料夾執行）。沒有手勢模型時，程式仍可使用，只是手勢功能會停用。
 
 如果 PowerShell 不允許執行 `Activate.ps1`，可改用命令提示字元執行 `activate.bat`。
-
-只使用 HSV 版時，不需要第 2、4、5 步，第 3 步改為：
-
-```powershell
-python -m pip install opencv-python numpy pygrabber pyserial keyboard simple-pid
-```
 
 ### 執行前確認
 
@@ -137,7 +237,7 @@ python -m pip install opencv-python numpy pygrabber pyserial keyboard simple-pid
 
 ## 執行方式
 
-需要兩個視窗：一個執行影像程式，一個執行馬達控制。影像程式一次只能開一個。
+需要兩個視窗：一個執行影像程式，一個執行馬達控制。影像程式一次只能開一個（乒乓球程式也算，它們會搶同一台相機）。
 
 ### 1. 啟動影像程式
 
@@ -177,23 +277,6 @@ Video 視窗右上角另有兩個狀態標示，只顯示在 Video 視窗，不�
 | `R` | 放開目標，重新自動選擇（和網頁的「解除鎖定」不同） |
 | `Q` | 離開 |
 
-**HSV 顏色追蹤**
-
-```bat
-python UDP_sender_adpative_HSV_arduCam_v2.py
-```
-```bat
-python UDP_sender_adpative_HSV_gemini2_v2.py
-```
-
-| 操作 | 功能 |
-|---|---|
-| 滑鼠拖曳 | 選取目標顏色，出現 `TARGET FOUND` 即可 |
-| `R` | 清除目標 |
-| `Q` | 離開 |
-
-建議使用顏色鮮明的目標，並避開膚色與木頭色。
-
 ### 2. 啟動馬達控制
 
 先把 Tilt 擺到**起始位置**（比想要的中心位置低 255 步，16 細分時約 28.7°），再雙擊一次 `run.bat` 開啟第二個視窗：
@@ -226,7 +309,7 @@ python UDP_PID_ZDT_TILT_RPM.py
 | `Q` | Pan 回到 Home，Tilt 回到 Home 再走 -255 步回到起始位置，然後結束程式 |
 | `Esc` | 立即停止並結束程式，Tilt 不歸位 |
 
-HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選人物或在網頁按「鎖定」，不用按 `A`。
+YOLO 版可直接點選人物或在網頁按「鎖定」，不用按 `A`。
 
 ### 3. 網頁監看、鎖定與錄影（YOLO 版）
 
@@ -279,7 +362,6 @@ HSV 版請確認已鎖定正確的目標，再按 `A`。YOLO 版可直接點選�
 - 比「1」時**馬達會立刻轉動**，不會等嗶聲結束。馬達程式沒開時也會嗶，但不會動作。
 - **手勢不能當作緊急停止**，需要確實停下時請按 `Space` 或關閉電源。
 - 錄影中比「1」，嗶聲會錄進影片。嗶聲從 Windows 預設的喇叭播放。
-- 乒乓球程式 `pingpong_detect_gemini2.py` 使用相同的手勢，但比「1」是**切換對打/顛球計數**，不會動到馬達；手勢只看畫面中最大的人，不必先鎖定。播放影片檔時沒有手勢與錄影。
 
 ## 安全注意事項
 
@@ -363,7 +445,7 @@ YOLO 版另外會送出模式切換封包：
 
 在馬達程式按 `I` 時，會送出 `OVERLAY,TOGGLE` 到 YOLO 程式的 15007 埠。馬達程式也會每 0.25 秒送出 `PID,AUTO` 或 `PID,MANUAL`，YOLO 版據此顯示「A」；超過 1 秒沒收到就不顯示。
 
-誤差會先換算成畫面寬度 320 px 的尺度再送出：HSV + Gemini 2 為畫面顯示值的 1/2，其他三個程式為 1/3。同樣的誤差資料也會送到 15006 埠，供繪圖程式使用。
+誤差會先換算成畫面寬度 320 px 的尺度再送出，YOLO 版為畫面顯示值的 1/3。同樣的誤差資料也會送到 15006 埠，供繪圖程式使用。
 
 ## 常見問題
 
@@ -372,7 +454,7 @@ YOLO 版另外會送出模式切換封包：
 | 顯示無法使用 CUDA | 用 `run.bat` 啟動環境；仍不行就重新安裝 CUDA 版 PyTorch |
 | 找不到攝影機 | 檢查 USB 連線與 `CAMERA_NAME`，並關閉其他使用相機的程式 |
 | 顯示「攝影機停止送出影像」 | 程式會自動重開相機，約需 3–6 秒。經常發生時，把相機直接接到電腦的 USB 3.0 孔（不經過 Hub）、換線，或把 `RECORD_HIGH_RES` 改成 `False` |
-| 找不到模型檔 | 執行安裝步驟 4，把 `yolo26n.pt` 放在程式資料夾 |
+| 找不到模型檔 | 確認 `yolo26n.pt` 在程式資料夾；遺失時執行安裝步驟 4 |
 | 錄影沒有聲音 | 重新啟動程式並選擇麥克風，確認測試音量高於 -60 dB，並在 Windows 隱私權設定允許傳統型應用程式存取麥克風 |
 | 比手勢沒有反應 | 確認人物已鎖定、手舉得夠高，並查看啟動時是否顯示「手勢功能停用」 |
 | 找不到 COM port | 檢查 USB 連線與 CH340 驅動程式，在選單按 `R` 重新搜尋 |
@@ -383,4 +465,11 @@ YOLO 版另外會送出模式切換封包：
 
 本專案的程式採用 [MIT License](LICENSE)。
 
-YOLO 版使用的 [Ultralytics](https://github.com/ultralytics/ultralytics) 套件與模型採用 AGPL-3.0 授權，不包含在本專案中，使用時請遵守其條款。
+本專案附帶的模型檔不屬於 MIT License，各自依原授權發布：
+
+| 檔案 | 來源 | 授權 |
+|---|---|---|
+| `yolo26n.pt` | [Ultralytics](https://github.com/ultralytics/ultralytics) | AGPL-3.0 |
+| `gesture_recognizer.task` | [Google MediaPipe](https://ai.google.dev/edge/mediapipe/solutions/vision/gesture_recognizer) | Apache-2.0 |
+
+YOLO 版與乒乓球程式使用的 Ultralytics 套件也採用 AGPL-3.0 授權，使用時請遵守其條款。

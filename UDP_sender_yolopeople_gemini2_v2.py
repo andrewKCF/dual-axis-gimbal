@@ -1,6 +1,6 @@
 """
 YOLO 人物追蹤（Orbbec Gemini 2 RGB + CUDA）
-偵測人物並以 UDP 送出 status,dx,dy，格式與 UDP_sender_adpative_HSV_gemini2_v2.py 相同。
+偵測人物並以 UDP 送出 status,dx,dy，給 UDP_PID_ZDT_TILT_RPM.py 控制馬達。
 相機以最高解析度擷取：縮小的畫面用來偵測與顯示，原始畫面用來錄影。
 """
 
